@@ -137,6 +137,10 @@ public static class CoopLife
     /// <summary>Revive progress shown over that player (0..1): the host's own count, or what the host sent.</summary>
     internal static float ProgressOf(byte slot) => slot < Players.MaxSlots ? _progress[slot] : 0f;
 
+    /// <summary>1.10.0: the downed state switched the local auto-cast off (ForceStopAutoCasting) and hasn't switched it back
+    /// on yet. The cast watchdog turns it back on if it's still on a few seconds after the player is up again.</summary>
+    internal static bool AutoCastStoppedByUs;
+
     /// <summary>Local player down or dead for real.</summary>
     internal static bool LocalOut
     {
@@ -263,7 +267,7 @@ public static class CoopLife
             }
         }
         catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][life] Freezing the downed body: {ex.Message}"); }
-        try { if (local._playerSkillAutoCast != null) local._playerSkillAutoCast.ForceStopAutoCasting = true; }
+        try { if (local._playerSkillAutoCast != null) { local._playerSkillAutoCast.ForceStopAutoCasting = true; AutoCastStoppedByUs = true; } }
         catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][life] ForceStopAutoCasting: {ex.Message}"); }
         if (CoopRole.IsHostSide) DropEnemiesTargeting(local);
         bool registered = EntityRegistry.TryGetEntity(local.Id, out var reg) && reg != null && reg.Pointer == local.Pointer;
@@ -368,7 +372,7 @@ public static class CoopLife
             Plugin.StaticLog.LogError($"[SoulstoneCoop][life] Revive (ragdoll): {ex}");
             try { if (local._character != null) local._character.SetMovementMode(MovementMode.Walking); } catch { /* best effort */ }
         }
-        try { if (local._playerSkillAutoCast != null) local._playerSkillAutoCast.ForceStopAutoCasting = false; }
+        try { if (local._playerSkillAutoCast != null) local._playerSkillAutoCast.ForceStopAutoCasting = false; AutoCastStoppedByUs = false; }
         catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][life] ForceStopAutoCasting off: {ex.Message}"); }
         RestoreCamera();
         if (why != "victory" && why != "portal") OnLocalRevivedEffect();
@@ -754,6 +758,7 @@ public static class CoopLife
         var obj = sgm != null ? sgm.MainObjective : null;
         if (obj == null)
         {
+            if (sgm == null && Modes.MasterySync.ForceVictory()) return; // 1.8.0: Mastery's main boss objective
             if (sgm == null && CompleteBossRoomProgress(data)) return;
             Plugin.StaticLog.LogWarning("[SoulstoneCoop][life] Victory: no MainObjective on this side.");
             return;
@@ -1002,6 +1007,7 @@ public static class CoopLife
             if (data.EnterPortalObjective != null) return true;
             // RunEnd(Victory) applied, the game's victory branch (which opens the portal) still on its way.
             var obj = data.SurvivorsGameManager != null ? data.SurvivorsGameManager.MainObjective : null;
+            if (data.SurvivorsGameManager == null && Modes.MasterySync.VictoryReached() is bool mastery) return mastery; // 1.8.0
             if (obj == null && data.SurvivorsGameManager == null)
             {
                 // BossRush map (SurvivorsBossRoomGameManager): its victory is GetMapProgress() >= 1.
@@ -1043,13 +1049,14 @@ public static class CoopLife
         }
         _hostLostTimer += dt;
         if (_hostLostTimer < HostLostDelay) return;
-        if (PauseSync.LocalReason != PauseReason.None)
+        // 1.10.0: our own upgrade selection (UpgradePause) counts as a screen to close too: it's no Esc state any more.
+        if (PauseSync.LocalReason != PauseReason.None || UpgradePause.LocalPending)
         {
             if (!_hostLostWaitingLogged)
             {
                 _hostLostWaitingLogged = true;
-                Plugin.StaticLog.LogInfo($"[SoulstoneCoop][life] Host lost: waiting for the local {PauseSync.LocalReason} screen to close before ending.");
-                Lobby.CoopSession.Notice(Ui.Loc.Msg(PauseSync.LocalReason is PauseReason.LevelUp or PauseReason.Choosing
+                Plugin.StaticLog.LogInfo($"[SoulstoneCoop][life] Host lost: waiting for the local {(UpgradePause.LocalPending ? "upgrade selection" : PauseSync.LocalReason.ToString())} screen to close before ending.");
+                Lobby.CoopSession.Notice(Ui.Loc.Msg(UpgradePause.LocalPending || PauseSync.LocalReason is PauseReason.LevelUp or PauseReason.Choosing
                     ? "nt.host_left_pick" : "nt.host_left_pause"), 10f);
             }
             return;
@@ -1089,12 +1096,12 @@ public static class CoopLife
         if (!InMatch || RunEnding || LeftAlone || LocalPlayerKilled()) { _staleRun = false; return; }
         _staleRunTimer += dt;
         if (_staleRunTimer < HostLostDelay) return;
-        if (PauseSync.LocalReason != PauseReason.None)
+        if (PauseSync.LocalReason != PauseReason.None || UpgradePause.LocalPending)
         {
             if (!_staleWaitingLogged)
             {
                 _staleWaitingLogged = true;
-                Plugin.StaticLog.LogInfo($"[SoulstoneCoop][life] Stale run: waiting for the local {PauseSync.LocalReason} screen to close before ending.");
+                Plugin.StaticLog.LogInfo($"[SoulstoneCoop][life] Stale run: waiting for the local {(UpgradePause.LocalPending ? "upgrade selection" : PauseSync.LocalReason.ToString())} screen to close before ending.");
             }
             return;
         }
@@ -1139,6 +1146,7 @@ public static class CoopLife
     {
         var data = GameManagerUtil.GameData;
         var obj = data != null && data.SurvivorsGameManager != null ? data.SurvivorsGameManager.MainObjective : null;
+        if (obj == null && data != null && data.SurvivorsGameManager == null && Modes.MasterySync.DebugVictory()) return; // 1.8.0
         if (obj == null && data != null && data.SurvivorsGameManager == null && CompleteBossRoomProgress(data)) return;
         if (obj == null) { Plugin.StaticLog.LogWarning("[SoulstoneCoop][life] F10: no MainObjective yet."); return; }
         Plugin.StaticLog.LogInfo($"[SoulstoneCoop][life] F10: forcing the boss objective ({obj.Current}/{obj.Total}).");

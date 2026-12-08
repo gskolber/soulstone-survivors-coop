@@ -139,6 +139,7 @@ public class CoopBehaviour : MonoBehaviour
             try { Lobby.CoopSession.Tick(Time.unscaledDeltaTime); }
             catch (System.Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop] CoopSession.Tick: {ex}"); }
             UpdateGhostLifecycle();
+            UpgradePause.Tick(); // 1.10.0: who has an upgrade selection pending (read by PauseSync in TimeUtil.SetTime)
             try { Ui.Loc.Tick(); }
             catch (System.Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop] Loc.Tick: {ex}"); }
             Ui.CoopUi.Tick();
@@ -149,6 +150,7 @@ public class CoopBehaviour : MonoBehaviour
             Life.PartnerHealth.Tick(Time.unscaledDeltaTime);
             Life.PartyStatus.Tick(Time.unscaledDeltaTime);
             Ui.PartyHud.Tick(Time.unscaledDeltaTime);
+            Ui.TeamXpHud.Tick(Time.unscaledDeltaTime); // 1.11.0: team XP multiplier above the XP bar
             Ui.PartyShot.Tick(); // debug: --coop-party-shot
             Summons.SummonSync.Tick(Time.unscaledDeltaTime);
             ClientSpawnBlock.Tick(Time.unscaledDeltaTime);
@@ -157,6 +159,7 @@ public class CoopBehaviour : MonoBehaviour
             Enemies.ClientPuppets.Tick(Time.unscaledDeltaTime);
             Enemies.RemoteProxy.Tick(Time.unscaledDeltaTime);
             Enemies.ClientIncomingDamage.Tick(Time.unscaledDeltaTime);
+            Enemies.EnemyStatusSync.Tick(Time.unscaledDeltaTime);
             Skills.CastSync.Tick(Time.unscaledDeltaTime);
             Skills.AlwaysOnSync.Tick(Time.unscaledDeltaTime);
             AscensionSync.Tick(Time.unscaledDeltaTime);
@@ -176,9 +179,14 @@ public class CoopBehaviour : MonoBehaviour
             Enemies.EnemyAttackAnims.Tick(Time.unscaledDeltaTime);
             Enemies.SpecialsDebug.Tick(Time.unscaledDeltaTime);
             Enemies.ObjectiveSync.Tick(Time.unscaledDeltaTime);
+            Modes.MasterySync.Tick(Time.unscaledDeltaTime); // 1.8.0: Mastery mode
+            Modes.CrusadeSync.Tick(Time.unscaledDeltaTime); // 1.9.0: Crusade map changes
+            DashRepeat.Tick(); // 1.11.0: hold the dash key to keep dashing
             Enemies.EnemyScaling.Tick(Time.unscaledDeltaTime);
             RebuildGhostIfModelInactive();
             HandleDebugHotkeys();
+            AutoTest.CoopAutoTest.Tick(); // test only (--coop-autotest)
+            Ui.MinimapFix.Tick();
             LogSyncStats();
         }
         catch (System.Exception ex)
