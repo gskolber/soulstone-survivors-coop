@@ -858,12 +858,14 @@ public static partial class PassiveObjectSync
         catch (Exception ex) { if (_errors++ < 5) Plugin.StaticLog.LogError($"[SoulstoneCoop][passives] Own: {ex}"); }
         try { TickRemote(dt); }
         catch (Exception ex) { if (_errors++ < 5) Plugin.StaticLog.LogError($"[SoulstoneCoop][passives] Remote: {ex}"); }
+        try { AssistTick(); } // 1.11.0: partners mine the Machine Spirit crystal (PassiveObjectSync.Assist.cs)
+        catch (Exception ex) { if (_errors++ < 5) Plugin.StaticLog.LogError($"[SoulstoneCoop][passives] Crystal assist: {ex}"); }
 
         _telemetryTimer += dt;
         if (_telemetryTimer < 10f) return;
         _telemetryTimer = 0f;
         if (Own.Count + Remote.Count + _sentSpawns + _recvSpawns + _missing + _errors + _sentParts + _recvParts == 0) return;
-        Plugin.StaticLog.LogInfo($"[SoulstoneCoop][passives] own={Own.Count} sentSpawns={_sentSpawns} sentStates={_sentStates} | others={Remote.Count} recvSpawns={_recvSpawns} built={_built} missing={_missing} errors={_errors} | parts sent={_sentParts} recv={_recvParts} applied={_appliedParts} unmatched={_unmatchedParts} | {GenericTelemetry()}");
+        Plugin.StaticLog.LogInfo($"[SoulstoneCoop][passives] own={Own.Count} sentSpawns={_sentSpawns} sentStates={_sentStates} | others={Remote.Count} recvSpawns={_recvSpawns} built={_built} missing={_missing} errors={_errors} | parts sent={_sentParts} recv={_recvParts} applied={_appliedParts} unmatched={_unmatchedParts} | {GenericTelemetry()}{AssistTelemetry()}");
         _sentSpawns = _sentStates = _recvSpawns = _built = 0;
         _sentParts = _recvParts = _appliedParts = _unmatchedParts = 0;
     }
@@ -899,6 +901,7 @@ public static partial class PassiveObjectSync
             }
         }
         Plugin.StaticLog.LogInfo($"[SoulstoneCoop][passives] Patches: {ok} applied, {failed} failed.");
+        ApplyAssistPatches(harmony); // 1.11.0
     }
 }
 

@@ -159,6 +159,13 @@ public static class MasterySync
         _cleanupUntil = -1f;
         _phaseWaitSince = -1f;
         _phaseReadyAt = -1f;
+        _phaseRechecks = 0;
+        _fallingFor = 0f;
+        _lastRescueAt = -100f;
+        _rescues = 0;
+        _mainBossAwake = false;
+        _bossBarTimer = 0f;
+        _bossBarFixes = 0;
         Once.Clear();
         if (mm != null) Plugin.StaticLog.LogInfo($"[SoulstoneCoop][mastery] Mastery match ({NetworkManager.Role}): cycles={mm.TotalCyclesAmount}.");
     }
@@ -375,10 +382,18 @@ public static class MasterySync
         if (trig && !_spawnerWasTriggered) Plugin.StaticLog.LogInfo($"[SoulstoneCoop][mastery] Guest: rune triggered here (#{_triggers}, cycle {mm.CurrentMasteryCycle}).");
         _spawnerWasTriggered = trig;
 
+        // 1.11.0: a boss phase runs on the game's clock; while the match is frozen (an upgrade pause, the menu) its
+        // timers don't count. 2026-12-08: the host leveled up during the arena teleport, the pause froze the guest's
+        // phase before its teleport, the 12 s check moved the guest "next to the host" into an arena that wasn't
+        // there yet on its side, and it fell through the map.
+        if (Time.timeScale <= 0.0001f) HoldPhaseTimers(Time.unscaledDeltaTime);
+
         SendPresence(dt);
         MainBossTick(mm);
+        KeepMainBossBar(mm, dt);
         if (_pendingPhases.Count > 0) PlayPendingPhases(mm);
         if (_phaseCheckAt > 0f && Time.unscaledTime >= _phaseCheckAt) CheckPhaseOutcome();
+        FallGuard(dt);
         if (!_hasHost) return;
         if (_host.JumpedToFinal && !_jumpedToFinal && mm.MainObjective != null)
         {
@@ -900,6 +915,95 @@ public static class MasterySync
         _phaseWatched = tr;
         _phaseWatchedName = name;
         _phaseCheckAt = Time.unscaledTime + PhaseCheckDelay;
+        _phaseRechecks = 0;
+    }
+
+    private static int _phaseRechecks;
+    private const float PhaseRecheckDelay = 3f;
+    private const int PhaseRecheckMax = 15;
+
+    /// <summary>1.11.0: the match is frozen this frame: push the boss phase's check and the puppet's hold back by it.</summary>
+    private static void HoldPhaseTimers(float unscaledDt)
+    {
+        if (unscaledDt <= 0f) return;
+        if (_phaseCheckAt > 0f) _phaseCheckAt += unscaledDt;
+        if (_holdFor != null && _holdUntil > 0f) _holdUntil += unscaledDt;
+    }
+
+    // ---------------- 1.11.0: guest fallen through the map ----------------
+
+    private const float FallDepth = -12f;      // this far under the floor (y 0 on these maps) for...
+    private const float FallSeconds = 1.5f;    // ...this long: we're falling, not on a lower floor
+    private const float FallRetry = 4f;
+    private const int FallMaxRescues = 6;
+    private static float _fallingFor, _lastRescueAt = -100f;
+    private static int _rescues;
+
+    /// <summary>Guest: our player keeps falling under the map (seen after an arena teleport that went wrong: y went
+    /// down to -131 and the guest was stuck in the void). Not while a boss phase is still playing here (its own
+    /// teleport is on its way): put us back next to the host, on its height.</summary>
+    private static void FallGuard(float dt)
+    {
+        var local = GameState.LocalPlayerEntity;
+        if (local == null || Life.CoopLife.LocalOut || Lobby.CoopSession.StageTransition || Time.timeScale <= 0.0001f) { _fallingFor = 0f; return; }
+        float y = local.transform.position.y;
+        if (y > FallDepth) { _fallingFor = 0f; return; }
+        _fallingFor += dt;
+        if (_fallingFor < FallSeconds || (BossCutsceneRunning && _fallingFor < 10f)) return; // a stuck phase doesn't keep us down there
+        if (_rescues >= FallMaxRescues || Time.unscaledTime - _lastRescueAt < FallRetry) return;
+        Vector3? hostPos = null;
+        foreach (var r in Lobby.CoopSession.Remotes)
+            if (r.IsHost && r.Ghost != null) hostPos = r.Ghost.transform.position;
+        if (!hostPos.HasValue || hostPos.Value.y < FallDepth * 0.5f) return; // the host isn't on solid ground either
+        _lastRescueAt = Time.unscaledTime;
+        _rescues++;
+        _fallingFor = 0f;
+        try
+        {
+            var ch = local._character;
+            if (ch == null) return;
+            var to = hostPos.Value + new Vector3(1.5f, 0.5f, 1.5f);
+            ch.Teleport(to);
+            ch.SetMovementMode(MovementMode.Walking);
+            Plugin.StaticLog.LogWarning($"[SoulstoneCoop][mastery] Guest: fell under the map (y={y:F1}); put back next to the host at {to} (#{_rescues}).");
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop][mastery] Guest: rescue from the fall: {ex.Message}"); }
+    }
+
+    // ---------------- 1.11.0: the main boss's health bar on the guest ----------------
+
+    private static bool _mainBossAwake;
+    private static float _bossBarTimer;
+    private static int _bossBarFixes;
+
+    /// <summary>MasteryStepLogPatch: a step of the game's Mastery flow ran here.</summary>
+    internal static void NoteStep(string name)
+    {
+        if (name == "ActivateSpecialBossRoutine" && CoopRole.IsClientSide) _mainBossAwake = true;
+    }
+
+    /// <summary>Guest: once the main boss is awake (ActivateSpecialBossRoutine), its health bar stays up. The host's
+    /// BossSpawnProcessor.ActiveSpecialBoss (0x804EA0) registers it (GameManagerUtil.RegisterBossEntity: the bar of
+    /// GameplayPanelManager.OnUpdate); on the guest that needs BossSpawnProcessor's own special boss, which the puppet
+    /// isn't, so it stayed out of BossEntities for the whole fight (the 2026-12-08 logs: bossBars=0 from the boss's
+    /// awakening to its death). A bar left over from before could still show; once gone (the guest went down and was
+    /// revived, a phase), the game never made a new one. Registered while it lives; ClientPuppets deregisters it.</summary>
+    private static void KeepMainBossBar(MasteryGameManager mm, float dt)
+    {
+        if (!_mainBossAwake) return;
+        _bossBarTimer += dt;
+        if (_bossBarTimer < 0.5f) return;
+        _bossBarTimer = 0f;
+        var boss = mm._mainBossEntity;
+        if (boss == null || !ClientPuppets.IsPuppet(boss)) return;
+        var h = boss._health;
+        if (h == null || h.HasBeenKilled || HostWon) return;
+        var list = GameManagerUtil.BossEntities;
+        if (list == null || list.Contains(boss)) return;
+        GameManagerUtil.RegisterBossEntity(boss);
+        ClientPuppets.MarkBossRegistered(boss);
+        _bossBarFixes++;
+        Plugin.StaticLog.LogInfo($"[SoulstoneCoop][mastery] Guest: the main boss wasn't in the boss list (no health bar); registered it (#{_bossBarFixes}).");
     }
 
     /// <summary>PhaseCheckDelay after a boss phase started: log how it went (both sides). Guest, after an intermediate
@@ -920,6 +1024,15 @@ public static class MasterySync
                                  $"me at {(local != null ? local.transform.position.ToString() : "-")}{(dist >= 0f ? $", {dist:F0} u from the host" : "")}.");
         if (!CoopRole.IsClientSide || !_phaseWatchedName.StartsWith("#") || local == null || !hostPos.HasValue || dist < 60f) return;
         if (Life.CoopLife.LocalDowned) return;
+        // 1.11.0: our phase is still playing (it may be waiting for its scene load, or was frozen by a pause): its own
+        // teleport takes us to the arena, which isn't there before it. Look again a bit later.
+        if ((state == "Ongoing" || state == "Waiting") && _phaseRechecks < PhaseRecheckMax)
+        {
+            _phaseRechecks++;
+            _phaseCheckAt = Time.unscaledTime + PhaseRecheckDelay;
+            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][mastery] Guest: boss phase {_phaseWatchedName} still {state} here; checking again in {PhaseRecheckDelay:F0} s ({_phaseRechecks}/{PhaseRecheckMax}).");
+            return;
+        }
         try
         {
             var ch = local._character;
@@ -1085,6 +1198,7 @@ public static class MasteryStepLogPatch
         {
             if (NetworkManager.Role == NetRole.None || __instance == null) return;
             Plugin.StaticLog.LogInfo($"[SoulstoneCoop][mastery] {__originalMethod.Name} ({NetworkManager.Role}, cycle {__instance.CurrentMasteryCycle}/{__instance.TotalCyclesAmount}).");
+            MasterySync.NoteStep(__originalMethod.Name);
         }
         catch { /* log only */ }
     }

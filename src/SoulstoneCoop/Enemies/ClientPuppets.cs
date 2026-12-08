@@ -119,10 +119,28 @@ public static class ClientPuppets
 
     internal static bool IsPuppet(Entity e) => ByPtr.ContainsKey(e.Pointer);
 
+    /// <summary>1.11.0 (Modes.MasterySync.KeepMainBossBar): a puppet put in GameManagerUtil.BossEntities from outside
+    /// (the Mastery main boss); ReleaseBoss takes it out again on its death, despawn or recycle.</summary>
+    internal static void MarkBossRegistered(Entity e)
+    {
+        if (e == null || !ByPtr.TryGetValue(e.Pointer, out var p)) return;
+        p.IsBoss = true;
+        p.BossRegistered = true;
+    }
+
     internal static bool TryGetNetId(Entity e, out ushort netId)
     {
         netId = 0;
         if (e == null || !ByPtr.TryGetValue(e.Pointer, out var p) || p.Dead) return false;
+        netId = p.NetId;
+        return true;
+    }
+
+    /// <summary>A live puppet's netId from its Entity pointer (EnemyStatusSync reads the pointer from memory).</summary>
+    internal static bool TryGetNetIdByPtr(IntPtr entityPtr, out ushort netId)
+    {
+        netId = 0;
+        if (entityPtr == IntPtr.Zero || !ByPtr.TryGetValue(entityPtr, out var p) || p.Dead) return false;
         netId = p.NetId;
         return true;
     }
@@ -1069,7 +1087,10 @@ public static class ClientPuppetHealthClampPatch
             if (healthChange >= 0f || ClientPuppets.ApplyingNetworkDeath || !CoopRole.IsClientSide) return;
             if (targetEntity == null || !ClientPuppets.IsPuppet(targetEntity)) return;
             if (Skills.RemoteCaster.IsCaster(attackerEntity)) return; // visual-only replay, never sent as damage
-            ClientPuppets.RecordDamage(attackerEntity, targetEntity, healthChange);
+            // 1.10.0: a DoT tick (or Doom burst) on a puppet is only drawn: the host's enemy holds everyone's statuses
+            // and deals every tick (EnemyStatusSync). Still clamped, so the puppet waits for the host's Died.
+            if (EnemyStatusSync.SuppressPuppetTickDamage) EnemyStatusSync.CountVisualTick();
+            else ClientPuppets.RecordDamage(attackerEntity, targetEntity, healthChange);
             var health = targetEntity._health;
             if (health == null) return;
             float floor = 1f - health.CurrentHealth; // most negative change that still leaves 1 HP

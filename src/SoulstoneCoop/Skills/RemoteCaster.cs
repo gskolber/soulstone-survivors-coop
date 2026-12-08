@@ -110,6 +110,112 @@ public static class RemoteCaster
             Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] A replayed skill summoned '{name}' here: removed (replicas are visual only; the partner's units come through SummonSync).");
     }
 
+    // ---------------- 1.10.0 (issue #8): a replica's pieces never outlive it ----------------
+
+    /// <summary>Every skill copy made this match (live or gone) and every caster recycled / lost this match: what the
+    /// update-loop guard (UpdateLoopGuard) may switch off when one of the game's update loops throws on it.</summary>
+    private static readonly HashSet<IntPtr> ReplicaSkillPtrs = new();
+    private static readonly HashSet<IntPtr> FormerCasterPtrs = new();
+    internal static int InFlightStopped;
+
+    /// <summary>A stand-in of another player (a caster, live or recycled this match, or the host's proxy of a client).</summary>
+    internal static bool IsReplicaOwner(Entity? e) =>
+        e != null && (IsCaster(e) || FormerCasterPtrs.Contains(e.Pointer) || RemoteProxy.IsProxy(e));
+
+    /// <summary>A skill copy made here for another player, or any skill whose caster is one of those stand-ins.</summary>
+    internal static bool IsReplicaSkill(Skill? s)
+    {
+        if (s == null) return false;
+        if (ReplicaSkillPtrs.Contains(s.Pointer)) return true;
+        Entity? owner = null;
+        try { owner = s.CasterEntity; } catch { /* torn down */ }
+        return IsReplicaOwner(owner);
+    }
+
+    /// <summary>A skill copy made here for another player this match (not the stand-in's own built-in skills).</summary>
+    internal static bool IsCopy(Skill? s) => s != null && ReplicaSkillPtrs.Contains(s.Pointer);
+
+    /// <summary>A stand-in that is gone (a caster recycled or lost this match).</summary>
+    internal static bool IsFormerCaster(Entity? e) => e != null && FormerCasterPtrs.Contains(e.Pointer) && !IsCaster(e);
+
+    /// <summary>The copy is still one of a live caster's (its caster is up and holds it).</summary>
+    internal static bool IsLiveCopy(Skill s)
+    {
+        foreach (var c in Casters.Values)
+        {
+            if (c.Entity == null || !c.Entity.gameObject.activeInHierarchy) continue;
+            foreach (var cp in c.Copies.Values) if (cp.Ptr == s.Pointer) return true;
+        }
+        return false;
+    }
+
+    /// <summary>UpdateLoopGuard: one of the game's update loops threw on this replica skill (or on a piece of it). Replicas
+    /// are visual only: that key is not replayed on that caster for the rest of the match, and the copy goes.</summary>
+    internal static void OnReplicaBroken(Skill s, string where)
+    {
+        foreach (var c in Casters.Values)
+        {
+            string? key = null;
+            foreach (var kv in c.Copies) if (kv.Value.Ptr == s.Pointer) { key = kv.Key; break; }
+            if (key == null) continue;
+            var copy = c.Copies[key];
+            c.Copies.Remove(key);
+            c.FailedKeys.Add(key);
+            c.Channeling.Remove(key);
+            DestroyCopy(copy);
+            Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] Replayed '{key}' of slot {c.Slot} broke the game's {where} here: removed, not replayed for the rest of the match (visual only, nothing of the partner's play changes).");
+            return;
+        }
+    }
+
+    /// <summary>What a copy has going on in the world: the SkillEffects on the copy itself (SpawnAreaEffectByDistance...
+    /// keeps running after the cast) and the pooled projectiles / areas it fired, which point back at it. Destroying the
+    /// copy (or recycling its caster) under them left a SkillEffect in SkillEffect.Instances whose OnUpdate threw a
+    /// NullReferenceException every frame until the scene changed (a 1.9.0 log, after "Remote caster 0 recycled"):
+    /// SkillEffect.UpdateAll aborted GameLoop.Update there every frame, skipping every system after it. Now it all stops
+    /// first, while the copy and its caster are still whole (seen in a 1.10.0 test: "stopped 4 running effect(s)...").</summary>
+    private static void StopInFlight(IReadOnlyCollection<Copy> copies, string why)
+    {
+        if (copies.Count == 0) return;
+        var ptrs = new HashSet<IntPtr>();
+        int effects = 0, pieces = 0;
+        foreach (var c in copies)
+        {
+            if (c.Skill == null) continue;
+            ptrs.Add(c.Ptr);
+            try
+            {
+                foreach (var fx in c.Skill.GetComponentsInChildren<SkillEffect>(true))
+                    if (fx != null && fx.enabled) { fx.enabled = false; effects++; } // OnDisable: out of SkillEffect.Instances now
+            }
+            catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] Stopping the effects of '{c.Key}': {ex.Message}"); }
+        }
+        if (ptrs.Count == 0) return;
+        try
+        {
+            var owned = new List<Component>();
+            foreach (var p in UnityEngine.Object.FindObjectsOfType<SkillProjectile>())
+                if (p != null && p.Skill != null && ptrs.Contains(p.Skill.Pointer)) owned.Add(p);
+            foreach (var a in UnityEngine.Object.FindObjectsOfType<SkillAreaEffect>())
+                if (a != null && a.Skill != null && ptrs.Contains(a.Skill.Pointer)) owned.Add(a);
+            foreach (var o in owned)
+            {
+                try
+                {
+                    var proj = o.TryCast<SkillProjectile>();
+                    if (proj != null) proj.Recycle();
+                    else o.TryCast<SkillAreaEffect>()?.Recycle();
+                }
+                catch { try { o.gameObject.SetActive(false); } catch { /* gone */ } }
+                pieces++;
+            }
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] Stopping replica projectiles / areas: {ex.Message}"); }
+        InFlightStopped += effects + pieces;
+        if (effects + pieces > 0)
+            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][casts] {why}: stopped {effects} running effect(s) and {pieces} projectile(s)/area(s) of {ptrs.Count} replayed skill(s) before removing them.");
+    }
+
     private static void RemoveReplicaSummons()
     {
         if (ReplicaSummons.Count == 0) return;
@@ -144,6 +250,8 @@ public static class RemoteCaster
         ForgetAll();
         CastSync.ClearSummonCache();
         ReplicaSummons.Clear();
+        ReplicaSkillPtrs.Clear(); // the old scene's objects are gone; their pointers may be reused
+        FormerCasterPtrs.Clear();
         _matchStarted = true;
     }
 
@@ -165,6 +273,14 @@ public static class RemoteCaster
                 if (c.Ptr != IntPtr.Zero && (c.Entity == null || !c.Entity.gameObject.activeInHierarchy))
                 {
                     Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] Remote caster {c.Slot} went inactive/destroyed - will recreate.");
+                    // 1.10.0: a caster that's only inactive (pooled) still holds our copies: they'd wake up under whatever
+                    // the pool makes of it next. Their running pieces stop and they go now (a destroyed one took them along).
+                    if (c.Entity != null)
+                    {
+                        var left = c.Copies.Values.ToArray();
+                        StopInFlight(left, $"remote caster {c.Slot} inactive");
+                        foreach (var copy in left) DestroyCopy(copy, inFlightStopped: true);
+                    }
                     ForgetCaster(c);
                 }
 
@@ -425,7 +541,7 @@ public static class RemoteCaster
     /// <summary>Scene gone: just drop the references (the objects went with it).</summary>
     private static void ForgetCaster(Caster c)
     {
-        if (c.Ptr != IntPtr.Zero) CasterPtrs.Remove(c.Ptr);
+        if (c.Ptr != IntPtr.Zero) { CasterPtrs.Remove(c.Ptr); FormerCasterPtrs.Add(c.Ptr); }
         if (c.StatsPtr != IntPtr.Zero) StatsPtrs.Remove(c.StatsPtr);
         c.Entity = null;
         c.StatsPtr = IntPtr.Zero;
@@ -457,6 +573,8 @@ public static class RemoteCaster
         if (!Casters.TryGetValue(slot, out var c)) return;
         var e = c.Entity;
         var copies = c.Copies.Values.ToArray();
+        // 1.10.0: first stop what the copies still have running, while copies and caster are whole (see StopInFlight).
+        if (e != null) StopInFlight(copies, $"remote caster {slot} removed ({reason})");
         ForgetCaster(c);
         c.AlwaysOnWanted.Clear(); // out of the run: its next SkillAlwaysOn brings them back
         Probes.RemoveAll(p => p.Caster == c);
@@ -464,7 +582,7 @@ public static class RemoteCaster
         try
         {
             // The Dummy goes back to the pool: our skill copies must not ride along.
-            foreach (var copy in copies) DestroyCopy(copy);
+            foreach (var copy in copies) DestroyCopy(copy, inFlightStopped: true);
             RestoreForPool(e);
             e.Recycle();
             Plugin.StaticLog.LogInfo($"[SoulstoneCoop][casts] Remote caster {slot} recycled ({reason}).");
@@ -475,8 +593,9 @@ public static class RemoteCaster
         }
     }
 
-    private static void DestroyCopy(Copy c)
+    private static void DestroyCopy(Copy c, bool inFlightStopped = false)
     {
+        if (!inFlightStopped) StopInFlight(new[] { c }, $"copy '{c.Key}' removed");
         try
         {
             if (c.Skill == null) return;
@@ -520,6 +639,7 @@ public static class RemoteCaster
 
             c = new Copy { Key = key, Skill = inst, Ptr = inst.Pointer, Kind = inst.GetIl2CppType().Name };
             caster.Copies[key] = c;
+            ReplicaSkillPtrs.Add(c.Ptr);
             // 1.6.0: TemporaryRotatingSkill.DoActivate (0x56A5B0) CrossFades its AnimationTrait (+0x268) on the skill's
             // CasterAnimator (+0x130) and throws if the trait is there and the animator isn't: our stand-in has no
             // AnimatorComponent (the Machinist's ResonatingCrystals NRE). Without the trait it skips the CrossFade and

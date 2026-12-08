@@ -82,7 +82,7 @@ public enum CrusadePortal : byte
 /// see Map progress) still hold: whoever is outside when one goes up is moved inside, and a guest without it in its
 /// scene is kept inside by position.
 /// </summary>
-public static class CrusadeSync
+public static partial class CrusadeSync
 {
     private const float RequestInterval = 1.5f; // the portal triggers fire every frame while the player stands in them
 
@@ -311,7 +311,12 @@ public static class CrusadeSync
             {
                 // Our own ShowMapSelectionUI is waiting on this panel: hand it the host's map, the game does the rest.
                 _allowedLoad = map;
+                TakeMineralPoolOf(panel, map); // 1.11.0: what the panel's own selection would have set
+                panel.IsOpen = false;          // and the panel closes as after its own selection (0x5EF406)
+                try { if (panel.MyAnimationGroup != null) panel.MyAnimationGroup.SetTargetVisibility(0f); } catch { }
                 panel.RequestedSceneLoadForMapId = map;
+                if (_vActive) Log($"Guest: vote #{_vSession} over: the host goes to {map} [{Tally()}].");
+                ResetVote();
                 Plugin.StaticLog.LogInfo($"[SoulstoneCoop][crusade] Guest: our map selection was open - it takes the host's {map}.");
             }
             else
@@ -356,11 +361,15 @@ public static class CrusadeSync
             var w = new NetDataWriter();
             w.Put((byte)PacketType.CrusadeChoosing);
             NetworkManager.Send(w, DeliveryMethod.ReliableOrdered);
-            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][crusade] Host: map selection open ({Where()}).");
+            bool vote = !_vActive && StartVote(); // 1.11.0: the map is voted (CrusadeVote.cs)
+            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][crusade] Host: map selection open ({Where()}){(vote ? ", map vote on" : "")}.");
         }
         else if (NetworkManager.Role == NetRole.Client)
         {
-            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][crusade] Guest: our own map selection opened ({Where()}) - the host's choice decides.");
+            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][crusade] Guest: our own map selection opened ({Where()}) - " +
+                                     $"{(Voting ? "showing the host's maps for the vote" : "the host's choice decides")}.");
+            var panel = Panel;
+            if (Voting && panel != null) ApplyHostOptions(panel);
         }
     }
 
@@ -375,7 +384,7 @@ public static class CrusadeSync
     internal static bool AllowPanelButton(string what)
     {
         if (!GuestConnected || !IsCrusade) return true;
-        CoopSession.Notice(Ui.Loc.Msg("nt.crusade_host_picks"), 4f);
+        CoopSession.Notice(Ui.Loc.Msg(Voting ? "nt.vote_host_only" : "nt.crusade_host_picks"), 4f);
         Plugin.StaticLog.LogInfo($"[SoulstoneCoop][crusade] Guest: {what} on the map selection refused - the host chooses.");
         return false;
     }
@@ -389,6 +398,7 @@ public static class CrusadeSync
         try
         {
             HandleHotkey();
+            VoteTick(); // 1.11.0: map vote
             LeashTick();
             DoorTick();
             MapStateTick();
@@ -430,6 +440,8 @@ public static class CrusadeSync
         _stateRecv = _killCopies = _proxyDriven = _resets = _removedEnemies = 0;
         ResetMapState();
         ResetLobby();
+        if (_vActive) Log($"Scene gone with map vote #{_vSession} still on [{Tally()}].");
+        ResetVote();
         if (_sent + _followed + _requests + _refused > 0)
             Plugin.StaticLog.LogInfo($"[SoulstoneCoop][crusade] Scene gone: sent {_sent}, followed {_followed}, portal requests {_requests}, own loads refused {_refused}.");
         _sentThisScene = false;
@@ -1270,8 +1282,9 @@ public static class CrusadeSync
             if (inv != null && inv.CrusadeMapKeyFragments != _hFragments) inv.CrusadeMapKeyFragments = _hFragments;
         }
         if (m.FinalBossMap) return; // the final boss is step 4
-        if (m.KillLastBossObjective == null && m.EnterBossRoomObjective != null && m._hasPlayedPresentation)
+        if (m.KillLastBossObjective == null && m.EnterBossRoomObjective != null && m._hasPlayedPresentation && GuestUnlockDue(m))
         {
+            GuestUnlockGameplay(m);
             var copy = new EliminateSpecificEntitiesObjective(_hKillId, Mathf.Max(1, _hKillTotal));
             m.KillLastBossObjective = copy;
             _killCopy = copy;
@@ -1299,6 +1312,44 @@ public static class CrusadeSync
             copy.Current = Mathf.Min(_hKillCurrent, copy.Total);
         }
         catch { _killCopy = null; }
+    }
+
+    /// <summary>1.11.0: this frame's CrusadeGameManager.UpdateAll would unlock the gameplay after the boss presentation
+    /// (0x4127C0): KillLastBossObjective null, presentation played, Global.ScaledTime past _unlockGameplayTime (start of
+    /// the presentation + its timeline's duration), and the extra frame the game waits for (_unlockGameplayNextFrame,
+    /// set by the previous UpdateAll) already gone by.</summary>
+    private static bool GuestUnlockDue(CrusadeGameManager m)
+    {
+        try { return m._unlockGameplayNextFrame && Global.ScaledTime >= m._unlockGameplayTime; }
+        catch { return true; } // can't read it: the old behaviour (the copy right away) beats the guest's own bosses
+    }
+
+    /// <summary>1.11.0: what the game's unlock (0x412831..0x412A4A) does, minus the bosses (the host's come as puppets)
+    /// and ResumeSpawning (the guest never spawns). Until 1.10 the guest's copy of the boss objective went in as soon as
+    /// the presentation started, so its own UpdateAll never unlocked: _isPlayingPresentation stayed on (Ui.Cutscene kept
+    /// the party panel, partner tags, downed rings and the level-up popup hidden for the rest of the map: "the host's
+    /// health top left disappears when the guest enters the titan's arena"), CombatActive stayed off, the player's
+    /// ascension stayed paused and the arrow to the boss room stayed on the HUD.</summary>
+    private static void GuestUnlockGameplay(CrusadeGameManager m)
+    {
+        try
+        {
+            var refs = m.SceneReferences;
+            var tracker = refs != null ? refs.BossRoomTracker : null;
+            if (tracker != null) TrackerPanelReferences.UnregisterTrack(tracker);
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][crusade] Guest unlock: boss room arrow: {ex.Message}"); }
+        try { GameManagerUtil.CombatActive = true; }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][crusade] Guest unlock: combat flag: {ex.Message}"); }
+        try
+        {
+            var player = GameManagerUtil.PlayerEntity;
+            if (player != null) player.StartAscension();
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][crusade] Guest unlock: ascension: {ex.Message}"); }
+        try { m._isPlayingPresentation = false; }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][crusade] Guest unlock: presentation flag: {ex.Message}"); }
+        Log("Guest: boss presentation over - gameplay unlocked (combat on, ascension resumed, co-op overlays back).");
     }
 
     // =====================================================================================
@@ -1581,9 +1632,9 @@ public static class CrusadePanelOpenPatch
 public static class CrusadePanelItemPatch
 {
     [HarmonyPrefix]
-    public static bool Prefix()
+    public static bool Prefix(CrusadeMapSelectionItem __instance)
     {
-        try { return CrusadeSync.AllowPanelButton("a map"); }
+        try { return CrusadeSync.OnItemPressed(__instance); } // 1.11.0: a click is a vote
         catch (Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop] CrusadePanelItemPatch: {ex}"); return true; }
     }
 }
@@ -1667,8 +1718,11 @@ public static class CrusadeLevelUpTransitionPatch
             bool cutscene = Ui.Cutscene.Running;
             var canvas = __instance != null ? __instance.Canvas : null;
             if (canvas != null && canvas.enabled == cutscene) canvas.enabled = !cutscene;
-            if (cutscene) return false;
-            return CrusadeSync.AllowLevelUpUpdate();
+            // 1.10.0: a held popup doesn't count for the upgrade pause (Net/UpgradePause) until it shows again.
+            if (cutscene) { Net.UpgradePause.NotePopupHeld(); return false; }
+            bool allow = CrusadeSync.AllowLevelUpUpdate();
+            if (!allow) Net.UpgradePause.NotePopupHeld();
+            return allow;
         }
         catch { return true; }
     }

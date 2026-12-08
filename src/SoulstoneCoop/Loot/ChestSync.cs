@@ -33,7 +33,9 @@ namespace SoulstoneCoop.Loot;
 ///   - its own InteractableRewardObject.UpdateAll never runs (no local loot, no guardians, no removal): the loot comes
 ///     from the host's ProcessLoot, the guardians as puppets;
 ///   - the copy's trigger shows the host's progress (TimeInteracting and InteractingEntity written before its OnUpdate,
-///     kept below InteractionTime), and its OnTriggerEnter/Exit only say whether our own player is inside;
+///     kept below InteractionTime), and its OnTriggerEnter/Exit only say whether our own player is inside; since 1.11.0
+///     our position inside the trigger's own colliders counts too (InTriggerShape), and a copy whose collider is still
+///     down well after its DelayToEnable gets it brought up (EnsureColliderUp);
 ///   - on RewardDespawn(opened) it plays the opening (ConsumeTrigger) and removes the copy.
 /// If a guest can't find the prefab, it still opens the chest by standing near the spot (FallbackRadius).
 ///
@@ -56,6 +58,9 @@ public static class ChestSync
     private const float ShowCap = 0.97f;            // the guest's copy never completes by itself
     private const float FallbackRadius = 2.2f;      // no copy: "inside" = this close to the chest
     private const float StaleInsideDistance = 8f;   // missed OnTriggerExit (collider gone): we're surely out
+    private const float PlayerRadius = 0.6f;        // 1.11.0: our player's capsule, for the copy's trigger shape
+    private const float ColliderGrace = 5f;         // 1.11.0: after DelayToEnable, the copy's collider must be up
+    private const float NearLogDistance = 2.5f;     // 1.11.0: log once when we stand this close but don't count as on it
     private const float TelemetryInterval = 10f;
     private const int MaxStatesPerPacket = 64;
 
@@ -66,6 +71,9 @@ public static class ChestSync
 
     /// <summary>Something to look at in the per-frame trigger patch (cheap early out for every other trigger).</summary>
     internal static bool Active => Tracked.Count > 0 || Mirrors.Count > 0;
+    /// <summary>Test script: chests / ore tracked here (host) and copies built here (guest).</summary>
+    internal static int TrackedCount => Tracked.Count;
+    internal static int MirrorCount => Mirrors.Count;
 
     public static void Tick(float dt)
     {
@@ -654,6 +662,11 @@ public static class ChestSync
         public bool Opening;
         public bool VoicePlayed;     // our character's "opening a chest" / "mining" line, once per object
         public float DestroyAt;
+        // 1.11.0: the copy's trigger colliders, to tell "we're on it" from its shape too (the physics enter alone missed
+        // a guarded chest on the Void Fields: the guest stood on it and never counted), and when the copy was built.
+        public readonly List<Collider> Colliders = new();
+        public float BuiltAt;
+        public bool ForcedCollider, NearLogged, ShapeLogged;
     }
 
     private static readonly Dictionary<ushort, Mirror> Mirrors = new();
@@ -759,17 +772,27 @@ public static class ChestSync
             if (m.PlayersOn > 0 && m.Trigger != null)
                 m.Progress = Mathf.Min(m.Progress + gameDt * m.Multiplier, m.Trigger.InteractionTime * ShowCap);
 
-            // Are we on it? From the copy's own trigger; without a copy, from the distance.
+            // Are we on it? From the copy's own trigger (its enter/exit, or our position inside its shape); without a
+            // copy, from the distance.
             bool inside = false;
             if (local != null && !localOut && canBuild)
             {
-                var d = local.transform.position - m.Pos;
+                var lp = local.transform.position;
+                var d = lp - m.Pos;
                 d.y = 0f;
                 float dist = d.magnitude;
                 if (m.Go != null && m.Trigger != null)
                 {
                     if (m.LocalInside && dist > StaleInsideDistance) m.LocalInside = false; // OnTriggerExit missed
-                    inside = m.LocalInside;
+                    EnsureColliderUp(m);
+                    bool inShape = InTriggerShape(m, lp);
+                    if (inShape && !m.LocalInside && !m.ShapeLogged)
+                    {
+                        m.ShapeLogged = true;
+                        Plugin.StaticLog.LogInfo($"[SoulstoneCoop][chests] Client: on #{m.Id} '{m.Name}' by its trigger's shape (no physics enter seen).");
+                    }
+                    inside = m.LocalInside || inShape;
+                    if (!inside && dist <= NearLogDistance && !m.NearLogged) LogNearButOut(m, dist);
                 }
                 else inside = dist <= FallbackRadius;
             }
@@ -785,6 +808,92 @@ public static class ChestSync
                 _presenceSent++;
             }
         }
+    }
+
+    /// <summary>1.11.0: the copy's trigger colliders (inactive ones too: the collider comes up after DelayToEnable).</summary>
+    private static void CollectColliders(Mirror m)
+    {
+        m.Colliders.Clear();
+        m.BuiltAt = Time.unscaledTime;
+        try
+        {
+            var trig = m.Trigger;
+            if (trig == null) return;
+            var root = trig.ColliderHolder != null ? trig.ColliderHolder.transform : trig.transform;
+            var all = root.GetComponentsInChildren<Collider>(true);
+            for (int i = 0; i < all.Length; i++)
+            {
+                var c = all[i];
+                if (c != null && c.isTrigger) m.Colliders.Add(c);
+            }
+            if (m.Colliders.Count == 0) // no trigger flagged as such: take every collider under the holder
+                for (int i = 0; i < all.Length; i++) if (all[i] != null) m.Colliders.Add(all[i]);
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Client: colliders of #{m.Id}: {ex.Message}"); }
+    }
+
+    /// <summary>1.11.0: our player stands inside the copy's trigger (its collider up), from the shape itself. The game's
+    /// OnTriggerEnter isn't the only way in: on the 2026-12-08 test a guarded chest on the Void Fields never saw the
+    /// guest's enter (presence never sent, the host opened it alone).</summary>
+    private static bool InTriggerShape(Mirror m, Vector3 pos)
+    {
+        var trig = m.Trigger;
+        if (trig == null || m.Opening || m.Colliders.Count == 0) return false;
+        var holder = trig.ColliderHolder;
+        if (holder != null && !holder.activeInHierarchy) return false; // not usable (yet)
+        try
+        {
+            foreach (var c in m.Colliders)
+            {
+                if (c == null || !c.enabled || !c.gameObject.activeInHierarchy) continue;
+                var b = c.bounds;
+                var p = new Vector3(pos.x, b.center.y, pos.z); // height doesn't matter
+                var cp = c.ClosestPoint(p);
+                cp.y = p.y;
+                if ((cp - p).sqrMagnitude <= PlayerRadius * PlayerRadius) return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (_shapeErrors++ < 3) Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Client: trigger shape of #{m.Id}: {ex.Message}");
+        }
+        return false;
+    }
+
+    private static int _shapeErrors;
+
+    /// <summary>1.11.0: the copy's collider comes up from its own Setup (RunDelayToEnable); if it still isn't up well
+    /// after DelayToEnable, bring it up (the host decides whether the chest can be opened anyway).</summary>
+    private static void EnsureColliderUp(Mirror m)
+    {
+        if (m.ForcedCollider || m.Opening || m.TriggerObject == null || m.Trigger == null) return;
+        var holder = m.Trigger.ColliderHolder;
+        if (holder == null || holder.activeInHierarchy) return;
+        float delay = Mathf.Max(0f, m.TriggerObject.DelayToEnable);
+        if (Time.unscaledTime - m.BuiltAt < delay + ColliderGrace) return;
+        m.ForcedCollider = true;
+        try
+        {
+            m.TriggerObject.EnableCollider();
+            Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Client: #{m.Id} '{m.Name}': its collider was still down {Time.unscaledTime - m.BuiltAt:F0} s after the copy was built (delay {delay:F1} s); brought it up.");
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Client: bringing #{m.Id}'s collider up: {ex.Message}"); }
+    }
+
+    /// <summary>1.11.0, log only: we stand right next to a copy and don't count as on it (what was seen on the test).</summary>
+    private static void LogNearButOut(Mirror m, float dist)
+    {
+        m.NearLogged = true;
+        try
+        {
+            var holder = m.Trigger?.ColliderHolder;
+            int up = 0;
+            foreach (var c in m.Colliders) if (c != null && c.enabled && c.gameObject.activeInHierarchy) up++;
+            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][chests] Client: {dist:F1} u from #{m.Id} '{m.Name}' but not on it: " +
+                                     $"holder={(holder == null ? "none" : holder.activeInHierarchy ? "up" : "down")} colliders={up}/{m.Colliders.Count} " +
+                                     $"state={m.Trigger?.State} enterSeen={m.LocalInside} hostPlayers={m.PlayersOn}.");
+        }
+        catch { /* log only */ }
     }
 
     /// <summary>1.3.2: on the host, InteractableRewardObject.UpdateAll has the player's character say its line when
@@ -845,6 +954,7 @@ public static class ChestSync
             // What InteractableRewardObject.Setup does that we want: the trigger (collider, delay, visuals) and the icon.
             // Not the rest: no yields (the loot is the host's), no spawn sound for chests far away.
             to.Setup();
+            CollectColliders(m);
             try { m.IconId = MinimapManager.RequestIcon(reward.MinimapIconType, go.transform, m.Pos); }
             catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Client: minimap icon for #{m.Id}: {ex.Message}"); }
             _built++;
@@ -888,6 +998,7 @@ public static class ChestSync
             m.TriggerPtr = trig.Pointer;
             MirrorByTrigger[m.TriggerPtr] = m;
             to.Setup(); // what StartTaskAtPosition does to it: collider after DelayToEnable, visuals
+            CollectColliders(m);
             RequestMirrorIcon(m, go.transform);
             _built++;
             Plugin.StaticLog.LogInfo($"[SoulstoneCoop][chests] Client: task marker #{m.Id} '{m.Name}' (task '{m.TaskAddress}', difficulty {m.Difficulty}) shown at {m.Pos}.");
@@ -982,11 +1093,23 @@ public static class ChestSync
     {
         var local = GameState.LocalPlayerEntity;
         if (other == null || local == null) return;
-        var rb = other.attachedRigidbody;
-        if (rb == null) return;
-        var e = rb.GetComponent<Entity>();
-        if (e == null || e.Pointer != local.Pointer) return;
+        if (!IsOwnPlayerCollider(other, local)) return;
         m.LocalInside = enter;
+    }
+
+    /// <summary>A collider of our own player: its rigidbody's Entity (the usual case), or (1.11.0) any collider under
+    /// our player's hierarchy, for a character whose collider has no rigidbody of its own.</summary>
+    private static bool IsOwnPlayerCollider(Collider other, Entity local)
+    {
+        var rb = other.attachedRigidbody;
+        if (rb != null)
+        {
+            var e = rb.GetComponent<Entity>();
+            if (e != null) return e.Pointer == local.Pointer;
+        }
+        var up = other.GetComponentInParent<Entity>();
+        if (up != null) return up.Pointer == local.Pointer;
+        return other.transform.IsChildOf(local.transform);
     }
 
     // ---------------- finding the prefab on the guest ----------------

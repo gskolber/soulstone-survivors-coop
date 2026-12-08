@@ -318,31 +318,61 @@ public static class CastSync
     // ---------------- summons: never replayed ----------------
 
     private static readonly HashSet<string> LoggedSummonKeys = new();
-    private static readonly Dictionary<IntPtr, bool> SummonCache = new();
+
+    /// <summary>Per object: the answer, the object's name when it was given (a pointer reused by another object within
+    /// the match must not inherit it) and, for a "no", when to look again.</summary>
+    private sealed class SummonVerdict { public bool Summons; public string Name = ""; public float RecheckAt; }
+    private static readonly Dictionary<IntPtr, SummonVerdict> SummonCache = new();
+    private const float SummonRecheckSeconds = 15f;
 
     /// <summary>A new match (RemoteCaster.OnMatchStarted): pointers of the old scene's skills may be reused.</summary>
     internal static void ClearSummonCache() => SummonCache.Clear();
 
-    /// <summary>Does this skill (an instance or a prefab) bring units into the world: the Summon tag, or any
-    /// SummonEntity*Effect under it. Cached per object (skill instances and prefabs live for the whole match).</summary>
+    /// <summary>Does this skill (an instance or a prefab) bring units into the world: the Summon tag, units it has out
+    /// right now (Skill.ActiveSummonsByEffect, the game's own list), or any SummonEntity*Effect under it.
+    /// 1.10.0: a "no" is looked at again every 15 s (an upgrade can add a summon effect to a skill the player already
+    /// had, and the ascension skills are set up from power-up data), and a cached answer only counts for the object it
+    /// was given for (same name); a "yes" stays for the match.</summary>
     internal static bool Summons(Skill? skill)
     {
         if (skill == null) return false;
         if ((skill.SkillType & SkillType.Summon) != 0) return true;
         var ptr = skill.Pointer;
-        if (SummonCache.TryGetValue(ptr, out bool cached)) return cached;
-        bool found = false;
+        string name;
+        try { name = skill.gameObject.name; } catch { name = ""; }
+        float now = Time.unscaledTime;
+        if (SummonCache.TryGetValue(ptr, out var v) && v.Name == name && (v.Summons || now < v.RecheckAt))
+        {
+            if (v.Summons || !HasActiveSummons(skill)) return v.Summons;
+        }
+        bool found = HasActiveSummons(skill);
+        if (!found)
+        {
+            try
+            {
+                foreach (var c in skill.GetComponentsInChildren<Component>(true))
+                {
+                    if (c == null) continue;
+                    if (global::SoulstoneCoop.Summons.SummonSync.SummonPrefabsOf(c) != null) { found = true; break; }
+                }
+            }
+            catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] Checking '{name}' for summons: {ex.Message}"); }
+        }
+        if (v != null && v.Name == name && !v.Summons && found)
+            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][casts] '{name}' summons units now (it didn't when first checked): no longer sent.");
+        SummonCache[ptr] = new SummonVerdict { Summons = found, Name = name, RecheckAt = now + SummonRecheckSeconds };
+        return found;
+    }
+
+    /// <summary>The skill has units of its own out in the world right now (the game's own bookkeeping).</summary>
+    private static bool HasActiveSummons(Skill skill)
+    {
         try
         {
-            foreach (var c in skill.GetComponentsInChildren<Component>(true))
-            {
-                if (c == null) continue;
-                if (global::SoulstoneCoop.Summons.SummonSync.SummonPrefabsOf(c) != null) { found = true; break; }
-            }
+            var list = skill.ActiveSummonsByEffect;
+            return list != null && list.Count > 0;
         }
-        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] Checking '{skill.gameObject.name}' for summons: {ex.Message}"); }
-        SummonCache[ptr] = found;
-        return found;
+        catch { return false; }
     }
 
     // ---------------- watchdog: the local player stopped casting ----------------
@@ -352,22 +382,43 @@ public static class CastSync
     private static float _lastLocalCast = -1f, _stallReportAt, _watchdogTimer;
     private static int _stalls;
 
-    internal static void NoteLocalCast() => _lastLocalCast = Time.time;
+    /// <summary>Casts of the local player since the game started (test script, AutoTest/CoopAutoTest).</summary>
+    internal static int LocalCastCount;
+
+    internal static void NoteLocalCast() { _lastLocalCast = Time.time; LocalCastCount++; }
+
+    // 1.10.0: the auto-cast's own state, watched apart from the casts.
+    private const float ForceStopRecoverSeconds = 3f, ForceStopReportSeconds = 60f;
+    private static float _forceStopSince = -1f, _forceStopReportAt, _disabledSince = -1f, _disabledReportAt;
+    private static IntPtr _ownerMismatchLogged;
 
     /// <summary>In a co-op run, alive, not paused, auto-cast on and enemies around, but no cast of ours for
     /// StallSeconds of game time: the "can't attack any more" state (the ascension summons report). Logs what
     /// could be in the way, and turns off any other player auto-cast that was never set up (its UpdateAll would throw
-    /// for every frame, which stops the loop that also runs ours).</summary>
+    /// for every frame, which stops the loop that also runs ours).
+    /// 1.10.0: stays as the fallback and the report, next to UpdateLoopGuard (a GameLoop.Update loop failing every frame
+    /// no longer takes the rest of the frame with it, and is named here) and RemoteCaster.StopInFlight (a replica's pieces
+    /// stop before it goes). It also looks at the auto-cast's own state (ForceStopAutoCasting, enabled, owner) and
+    /// recovers only what the mod itself left wrong.</summary>
     private static void Watchdog()
     {
         // Perf: once a second is plenty (the cast time itself comes from the capture patch).
         _watchdogTimer += Time.unscaledDeltaTime;
         if (_watchdogTimer < 1f) return;
         _watchdogTimer = 0f;
-        if (!NetworkManager.HasPeer || !GameManagerUtil.HasGameManager || !Lobby.CoopSession.LocalInRun || Time.timeScale <= 0f) { _lastLocalCast = -1f; return; }
+        if (!NetworkManager.HasPeer || !GameManagerUtil.HasGameManager || !Lobby.CoopSession.LocalInRun || Time.timeScale <= 0f)
+        {
+            _lastLocalCast = -1f;
+            _forceStopSince = _disabledSince = -1f;
+            return;
+        }
         var local = GameState.LocalPlayerEntity;
         var auto = local != null ? local._playerSkillAutoCast : null;
-        if (local == null || auto == null || auto.ForceStopAutoCasting || Life.CoopLife.LocalOut) { _lastLocalCast = Time.time; return; }
+        if (local == null || auto == null) { _lastLocalCast = -1f; return; }
+        bool outOfPlay = Life.CoopLife.LocalOut;
+        bool cutscene = Modes.MasterySync.BossCutsceneRunning || Ui.Cutscene.Running;
+        CheckAutoCastState(local, auto, outOfPlay, cutscene);
+        if (auto.ForceStopAutoCasting || outOfPlay || cutscene) { _lastLocalCast = Time.time; return; }
         if (_lastLocalCast < 0f || Time.time < _lastLocalCast) { _lastLocalCast = Time.time; return; }
         float idle = Time.time - _lastLocalCast;
         if (idle < StallSeconds || Time.unscaledTime < _stallReportAt) return;
@@ -382,8 +433,6 @@ public static class CastSync
                 if (e != null && ClientSpawnBlock.IsEnemyTeam(e) && (e.transform.position - at).sqrMagnitude < 15f * 15f) near++;
             }
         if (near == 0) return; // nothing to hit: not casting is normal
-        // 1.8.0: a Mastery boss cutscene stops everyone's casting on purpose (SetCombatStateAction).
-        if (Modes.MasterySync.BossCutsceneRunning) return;
         _stallReportAt = Time.unscaledTime + StallReportInterval;
         _stalls++;
 
@@ -396,16 +445,75 @@ public static class CastSync
                 if (a == null) continue;
                 var owner = a._casterEntity;
                 bool mine = a.Pointer == auto.Pointer;
-                autos.Add($"{a.gameObject.name}{(mine ? "(ours)" : owner == null ? "(NOT SET UP)" : $"(of {owner.gameObject.name})")}");
+                autos.Add($"{UpdateLoopGuard.Describe(a)}{(mine ? " (ours)" : "")}{(a.enabled ? "" : " (disabled)")}");
+                // Never set up: its UpdateAll throws every frame (UpdateLoopGuard catches it, this is the fallback).
                 if (!mine && owner == null && a.enabled) { a.enabled = false; healed++; }
             }
         }
         catch (Exception ex) { autos.Add("scan failed: " + ex.Message); }
-        Plugin.StaticLog.LogWarning(
+        int skills = -1;
+        try { var sc = local._skillCaster; skills = sc != null && sc.Skills != null ? sc.Skills.Count : -1; } catch { }
+        string recent = UpdateLoopGuard.Recent(StallReportInterval);
+        // A lone enemy nearby that nothing targets (out of range, untargetable) makes short false stalls: info only.
+        bool serious = near >= 3 || idle >= 30f || recent != "none";
+        string msg =
             $"[SoulstoneCoop][casts] Local player has not cast for {idle:F0} s with {near} enemies within 15 u (stall #{_stalls}). " +
+            $"skills={skills} forceStop={auto.ForceStopAutoCasting} enabled={auto.enabled} " +
             $"autoCasts=[{string.Join(", ", autos)}]{(healed > 0 ? $" - {healed} never-set-up auto-cast(s) turned off" : "")}; " +
-            $"remote casters={RemoteCaster.Active} copies=[{RemoteCaster.DescribeCopies()}] replicaSummonsRemoved={RemoteCaster.ReplicaSummonsRemoved}. " +
-            "Please send this log.");
+            $"update loops that threw (last {StallReportInterval:F0} s): {recent}; {UpgradePause.Summary()}; " +
+            $"remote casters={RemoteCaster.Active} copies=[{RemoteCaster.DescribeCopies()}] replicaSummonsRemoved={RemoteCaster.ReplicaSummonsRemoved} " +
+            $"replicaPiecesStopped={RemoteCaster.InFlightStopped}.";
+        if (serious) Plugin.StaticLog.LogWarning(msg + " Please send this log.");
+        else Plugin.StaticLog.LogInfo(msg);
+    }
+
+    /// <summary>The local auto-cast's own switches, apart from the casts:
+    ///  - ForceStopAutoCasting still on a few seconds after the player is up again, when the co-op downed state set it
+    ///    (CoopLife.AutoCastStoppedByUs): turned back off, logged. Set by the game (a mechanic, a cutscene): only reported,
+    ///    after a minute, never touched;
+    ///  - the component disabled (out of the game's auto-cast loop) while alive: reported, never touched (the game may);
+    ///  - its caster not being our player: reported once.
+    /// Cooldowns, skills and the other players' components are never touched.</summary>
+    private static void CheckAutoCastState(Entity local, PlayerSkillAutoCastComponent auto, bool outOfPlay, bool cutscene)
+    {
+        float now = Time.unscaledTime;
+        if (auto.ForceStopAutoCasting && !outOfPlay && !cutscene)
+        {
+            if (_forceStopSince < 0f) _forceStopSince = now;
+            float on = now - _forceStopSince;
+            if (Life.CoopLife.AutoCastStoppedByUs && on >= ForceStopRecoverSeconds)
+            {
+                auto.ForceStopAutoCasting = false;
+                Life.CoopLife.AutoCastStoppedByUs = false;
+                _forceStopSince = -1f;
+                Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] RECOVERY: the auto-cast was still stopped by the co-op downed state {on:F0} s after the player got up (ForceStopAutoCasting): turned back on.");
+            }
+            else if (!Life.CoopLife.AutoCastStoppedByUs && on >= ForceStopReportSeconds && now >= _forceStopReportAt)
+            {
+                _forceStopReportAt = now + ForceStopReportSeconds;
+                Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] The game has kept the local auto-cast stopped (ForceStopAutoCasting) for {on:F0} s; not set by the mod, left as it is. {UpdateLoopGuard.Recent(ForceStopReportSeconds)}.");
+            }
+        }
+        else _forceStopSince = -1f;
+
+        if (!auto.enabled && !outOfPlay)
+        {
+            if (_disabledSince < 0f) _disabledSince = now;
+            if (now - _disabledSince >= 10f && now >= _disabledReportAt)
+            {
+                _disabledReportAt = now + ForceStopReportSeconds;
+                Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] The local auto-cast component has been disabled for {now - _disabledSince:F0} s (out of the game's auto-cast loop); left as it is.");
+            }
+        }
+        else _disabledSince = -1f;
+
+        Entity? owner = null;
+        try { owner = auto._casterEntity; } catch { }
+        if (owner != null && owner.Pointer != local.Pointer && _ownerMismatchLogged != auto.Pointer)
+        {
+            _ownerMismatchLogged = auto.Pointer;
+            Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] The local auto-cast's caster is '{owner.gameObject.name}', not our player: {UpdateLoopGuard.Describe(auto)}.");
+        }
     }
 
     // ---------------- receiver ----------------

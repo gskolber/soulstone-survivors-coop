@@ -22,8 +22,11 @@ public enum PauseReason : byte
 /// TimeUtil.SetTime runs every frame and sets Time.timeScale to the product of the game's pause
 /// factors; our postfix reads the LOCAL state from those factors (before the remote state is applied,
 /// so two players can't latch each other paused) and then forces timeScale to 0 while someone else is paused.
-/// Level-ups never freeze anyone in co-op (LevelUpPolicy, issue #1): the popup's own factor is left out of timeScale,
-/// and the state sent is None (overlay) or Choosing (debug full panel). Only Esc pauses.
+/// Level-ups: 1.10.0 (issue #13) with [Coop] UpgradeSelectionPause on, an upgrade selection is a pause source of its
+/// own (UpgradePause: host-authoritative mask, everyone waits until every player has picked), separate from the Esc
+/// state below; the state sent here stays None for it. With it off, level-ups never freeze anyone (LevelUpPolicy,
+/// issue #1): the popup's own factor is left out of timeScale, and the state sent is None (overlay) or Choosing
+/// (debug full panel).
 /// Phase 9 (user's rule): Esc by anyone freezes everyone, and the host can unfreeze: when it closes its own pause
 /// menu, or presses F4, whoever was pausing stops counting (PauseOverride) until it pauses again.
 /// The host forwards every client's PauseState to the others (PacketRouter).
@@ -79,6 +82,7 @@ public static class PauseSync
         _overrideMask = 0;
         _sentOnce = false;
         LevelUpPolicy.ResetForRun();
+        UpgradePause.ResetForRun();
     }
 
     private static bool _sentOnce;
@@ -90,6 +94,7 @@ public static class PauseSync
     {
         if (_hooked) return;
         _hooked = true;
+        UpgradePause.EnsureHooked();
         NetworkManager.PeerConnected += slot =>
         {
             _sentOnce = false; // resend our state to the new peer
@@ -126,10 +131,11 @@ public static class PauseSync
                 * TimeUtil.ControllerDisconnectedTime * TimeUtil.CreditsTime * TimeUtil.PlayerDataTime;
         }
         var previous = LocalReason;
-        // A level-up is never a pause for the others (issue #1). Without co-op (nobody else in the run) the popup
-        // still pauses our own game, and that's nobody else's business either.
+        // The Esc pause state only. A level-up is never an Esc pause for the others: with the upgrade pause (1.10.0) it
+        // is its own source (UpgradePause, below); without it, it doesn't pause anyone (issue #1). Without co-op the
+        // popup still pauses our own game, and that's nobody else's business either.
         LocalReason = TimeUtil.PauseTime < 0.001f ? PauseReason.Pause
-                    : levelUpPopup && noPause && !overlay ? PauseReason.Choosing // debug full panel: banner only
+                    : levelUpPopup && noPause && !overlay && !UpgradePause.ModeOn ? PauseReason.Choosing // debug full panel: banner only
                     : PauseReason.None;
         LevelUpPolicy.DebugHotkey();
 
@@ -151,10 +157,23 @@ public static class PauseSync
             HostUnpauseHotkey();
         }
 
-        // Phase 6: also hold our match while someone else is still loading (RunSync, bounded).
-        if (RemotePaused || Lobby.RunSync.HoldForPartner)
+        // Independent pause sources, each released only by its own owner: someone else's Esc pause (lifted by the host's
+        // F4 / menu), someone else still loading (RunSync, bounded), and someone else's upgrade selection (1.10.0,
+        // UpgradePause: until every player has picked). Any of them holds our match; none of them clears another.
+        // Otherwise timeScale stays what the game computed (our own Esc, our own level-up popup, death guard...).
+        bool escHold = RemotePaused, loadHold = Lobby.RunSync.HoldForPartner, upgradeHold = UpgradePause.FreezesUs;
+        if (escHold || loadHold || upgradeHold)
             Time.timeScale = 0f;
+        if (upgradeHold != _upgradeHoldLogged)
+        {
+            _upgradeHoldLogged = upgradeHold;
+            Plugin.StaticLog.LogInfo(upgradeHold
+                ? $"[SoulstoneCoop][upgrade-pause] Match held by the others' selections ({UpgradePause.Summary()}; esc={escHold} loading={loadHold})."
+                : $"[SoulstoneCoop][upgrade-pause] Others' selections no longer hold the match (esc={escHold} loading={loadHold} timeScale={Time.timeScale}).");
+        }
     }
+
+    private static bool _upgradeHoldLogged;
 
     /// <summary>F4 on the host (F7/F8 are the specials debug keys): lift every other player's pause right away (the menu stays open on their side).</summary>
     private static void HostUnpauseHotkey()
