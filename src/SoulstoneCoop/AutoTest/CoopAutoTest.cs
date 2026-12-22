@@ -216,11 +216,13 @@ internal static class CoopAutoTest
         }
         if (Step(33, 32f)) CheckRunning("S3 after both picks -> everyone running");
 
-        // S4: the host's F4 (lifts Esc pauses) must not cancel the upgrade pause.
+        // S4: the host's F4 lifts the Esc pauses and releases every open upgrade choice (1.12.0): slot 1 is still
+        // choosing, but the match goes on; after its pick everyone keeps running.
         if (Step(40, 33f)) { _pickDelay = 5f; if (Me == 1) LevelUp(1, "S4"); }
-        if (Step(41, 35f) && Me == 0) LiftEscPauses();
-        if (Step(42, 36f)) CheckFrozen("S4 after the host's F4 -> still frozen (slot 1 selecting)", wantBit: 1);
-        if (Step(43, 41f)) CheckRunning("S4 after slot 1's pick -> everyone running");
+        if (Step(41, 34.5f)) CheckFrozen("S4 slot 1 selecting -> everyone frozen", wantBit: 1);
+        if (Step(42, 35f) && Me == 0) LiftEscPauses();
+        if (Step(43, 36.5f)) CheckRunning("S4 after the host's F4 -> everyone running (slot 1 still choosing)");
+        if (Step(44, 41f)) CheckRunning("S4 after slot 1's pick -> everyone running");
 
         // S5 (3 players): slot 2 selects, its connection drops (no pick): the others go on; it reconnects with the popup
         // still open: everyone pauses again; it picks 3 s after it's back: everyone runs.
@@ -762,7 +764,8 @@ internal static class CoopAutoTest
     {
         var m = typeof(PauseSync).GetMethod("LiftOthers", BindingFlags.NonPublic | BindingFlags.Static);
         m?.Invoke(null, new object[] { "F4 (autotest)", true });
-        Log("S4 host pressed F4 (lift the others' pauses).");
+        bool released = UpgradePause.HostLift();
+        Log($"S4 host pressed F4 (lift the others' pauses; upgrade choices released={released}).");
     }
 
     private static GameObject BreakSkillEffectLoop()
