@@ -25,6 +25,10 @@
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File tools\test-local.ps1 -Players 3 -AutoTest
     Scripted upgrade-pause / update-loop-guard session; then: python tools\autotest-report.py dist\test-local\<date-time>
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File tools\test-local.ps1 -AutoTest -Objects
+    Issue #11: B breaks the ores and healing crystals A spawns and checks its own weapon materials (X11 checks); the
+    report then has an "issue #11" section with the loot summary of each window.
 #>
 [CmdletBinding()]
 param(
@@ -45,7 +49,9 @@ param(
     [switch]$Heroes,
     # With -AutoTest: the minimap around upgrade choices, then the enemy count over 90 s.
     [switch]$Misc,
-    # With -AutoTest: the host spawns minerals, healing crystals and a chest; every window lists what it got.
+    # With -AutoTest: the host spawns minerals, healing crystals and a chest; every window lists what it got. The guests
+    # break the ores and check their InventoryData.Items grew, then break the crystals and check they were healed
+    # (issue #11).
     [switch]$Objects,
     # With -Misc: [Coop] EnemyScalePerPlayer for this session only (the .cfg is not touched). Empty = the .cfg's value.
     [string]$EnemyScale = ''
@@ -65,6 +71,9 @@ $BuildOut = Join-Path $RepoRoot 'src\SoulstoneCoop\bin\Debug\net6.0'
 function Fail([string]$msg) { Write-Host "ERROR: $msg" -ForegroundColor Red; exit 1 }
 function Step([string]$msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
+if (-not $AutoTest -and ($NoLoopGuard -or $Heroes -or $Misc -or $Objects -or $EnemyScale)) {
+    Write-Host "note: -NoLoopGuard / -Heroes / -Misc / -Objects / -EnemyScale only work with -AutoTest: ignored" -ForegroundColor Yellow
+}
 if (-not (Test-Path $Exe)) { Fail "game not found: $Exe (pass -GameDir)" }
 if (Get-Process -Name 'Soulstone Survivors' -ErrorAction SilentlyContinue) { Fail "the game is already running: close it first" }
 New-Item -ItemType Directory -Force $OutRoot | Out-Null
