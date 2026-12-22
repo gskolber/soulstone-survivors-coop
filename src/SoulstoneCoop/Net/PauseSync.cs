@@ -28,7 +28,8 @@ public enum PauseReason : byte
 /// issue #1): the popup's own factor is left out of timeScale, and the state sent is None (overlay) or Choosing
 /// (debug full panel).
 /// Phase 9 (user's rule): Esc by anyone freezes everyone, and the host can unfreeze: when it closes its own pause
-/// menu, or presses F4, whoever was pausing stops counting (PauseOverride) until it pauses again.
+/// menu, or presses F4, whoever was pausing stops counting (PauseOverride) until it pauses again. F4 also releases
+/// every upgrade selection open right now (UpgradePause.HostLift), until that player's next one.
 /// The host forwards every client's PauseState to the others (PacketRouter).
 /// </summary>
 public static class PauseSync
@@ -135,7 +136,7 @@ public static class PauseSync
         // is its own source (UpgradePause, below); without it, it doesn't pause anyone (issue #1). Without co-op the
         // popup still pauses our own game, and that's nobody else's business either.
         LocalReason = TimeUtil.PauseTime < 0.001f ? PauseReason.Pause
-                    : levelUpPopup && noPause && !overlay && !UpgradePause.ModeOn ? PauseReason.Choosing // debug full panel: banner only
+                    : levelUpPopup && noPause && !overlay && (!UpgradePause.ModeOn || UpgradePause.LocalLetGo) ? PauseReason.Choosing // debug full panel: banner only
                     : PauseReason.None;
         LevelUpPolicy.DebugHotkey();
 
@@ -159,7 +160,8 @@ public static class PauseSync
 
         // Independent pause sources, each released only by its own owner: someone else's Esc pause (lifted by the host's
         // F4 / menu), someone else still loading (RunSync, bounded), and someone else's upgrade selection (1.10.0,
-        // UpgradePause: until every player has picked). Any of them holds our match; none of them clears another.
+        // UpgradePause: until every player has picked, the host's F4, or the time limit). Any of them holds our match;
+        // none of them clears another.
         // Otherwise timeScale stays what the game computed (our own Esc, our own level-up popup, death guard...).
         bool escHold = RemotePaused, loadHold = Lobby.RunSync.HoldForPartner, upgradeHold = UpgradePause.FreezesUs;
         if (escHold || loadHold || upgradeHold)
@@ -175,26 +177,33 @@ public static class PauseSync
 
     private static bool _upgradeHoldLogged;
 
-    /// <summary>F4 on the host (F7/F8 are the specials debug keys): lift every other player's pause right away (the menu stays open on their side).</summary>
+    /// <summary>F4 on the host (F7/F8 are the specials debug keys): lift every other player's pause right away (the menu
+    /// stays open on their side), and every upgrade selection open now (the popups stay open, without the pause).</summary>
     private static void HostUnpauseHotkey()
     {
         var kb = Keyboard.current;
         bool f4 = kb != null && kb.f4Key.isPressed;
-        if (f4 && !_prevF4 && !Ui.CoopUi.IsTyping) LiftOthers("F4");
+        if (f4 && !_prevF4 && !Ui.CoopUi.IsTyping)
+        {
+            bool esc = LiftOthers("F4");
+            if (UpgradePause.HostLift() && !esc) Lobby.CoopSession.Notice(Ui.Loc.Msg("nt.you_unpaused"), 3f);
+        }
         _prevF4 = f4;
     }
 
     /// <param name="includeLevelUp">F4 lifts a pausing level-up too; closing the host's own menu only lifts Esc pauses.</param>
-    private static void LiftOthers(string why, bool includeLevelUp = true)
+    /// <returns>Any pause was lifted.</returns>
+    private static bool LiftOthers(string why, bool includeLevelUp = true)
     {
         int mask = _overrideMask;
         foreach (var s in Players.Others)
             if (Reasons[s] == PauseReason.Pause || (includeLevelUp && Reasons[s] == PauseReason.LevelUp)) mask |= 1 << s;
-        if (mask == _overrideMask) return;
+        if (mask == _overrideMask) return false;
         _overrideMask = mask;
         Plugin.StaticLog.LogInfo($"[SoulstoneCoop][pause] Host lifted the others' pause ({why}): mask={mask:X2}.");
         Lobby.CoopSession.Notice(Ui.Loc.Msg("nt.you_unpaused"), 3f);
         SendOverride();
+        return true;
     }
 
     private static void SetOverride(byte slot, bool on)

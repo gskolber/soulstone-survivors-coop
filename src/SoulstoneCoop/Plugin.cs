@@ -122,7 +122,8 @@ public class Plugin : BasePlugin
         Modes.CrusadeSync.ApplyVotePatches(harmony);
         Modes.CrusadeTaskBosses.ApplyPatch(harmony);
         // 1.10.0 (issue #8): one update loop's exception no longer stops the rest of GameLoop.Update (and the auto-cast).
-        if (!AutoTest.CoopAutoTest.NoLoopGuard) Skills.UpdateLoopGuard.ApplyPatches(harmony);
+        // Patched only when the first other player connects: single player never gets these patches.
+        if (!AutoTest.CoopAutoTest.NoLoopGuard) Skills.UpdateLoopGuard.Arm(harmony);
         else Log.LogWarning("[SoulstoneCoop][loopguard] NOT installed (--coop-no-loopguard, test only).");
 
         // Patched by hand: its by-value struct parameter (EntityByEnemyPrefabData) is the kind of signature

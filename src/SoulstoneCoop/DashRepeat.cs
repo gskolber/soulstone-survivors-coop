@@ -7,7 +7,7 @@ namespace SoulstoneCoop;
 
 /// <summary>
 /// 1.11.0: holding the dash key dashes again as soon as a dash charge is back, until the key is let go ([Gameplay]
-/// HoldToDash). Solo and co-op alike; only the local player.
+/// HoldToDash). Only in a co-op session (single player stays the game's own); only the local player.
 ///
 /// The game dashes on the key's press only: PlayerCharacter.OnDash (0x7A8A30) calls Dash(false) when its action is
 /// performed (unless a setting moves the dash to the mouse button), OnMouseDash calls Dash(true) when the mouse-dash
@@ -25,7 +25,8 @@ internal static class DashRepeat
     internal static void Bind(ConfigFile cfg)
     {
         Enabled = cfg.Bind("Gameplay", "HoldToDash", true,
-            "Hold the dash key (or the mouse-dash button) to keep dashing: each time a dash charge comes back, you dash again, until you let go.");
+            "In co-op: hold the dash key (or the mouse-dash button) to keep dashing: each time a dash charge comes back, you dash again, until you let go. " +
+            "Single player is never changed.");
         Delay = cfg.Bind("Gameplay", "HoldToDashDelay", 0.25f, new ConfigDescription(
             "How long the dash key must be held before the repeat starts (seconds), so a normal tap stays a single dash.",
             new AcceptableValueRange<float>(0.05f, 2f)));
@@ -47,6 +48,9 @@ internal static class DashRepeat
     internal static void Tick()
     {
         if (Enabled == null || !Enabled.Value) return;
+        // Co-op only: without a co-op session (hosting, connected, or a guest's run after its host dropped) the game's own
+        // dash stays exactly as it is.
+        if (!CoopRole.IsHostSide && !CoopRole.IsClientSide) { _wasDashing = false; return; }
         try { Run(); }
         catch (Exception ex)
         {

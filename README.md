@@ -88,7 +88,8 @@ Next, in order (details in [`docs/roadmap.md`](docs/roadmap.md)):
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `[Coop] UpgradeSelectionPause` | `true` | Host (decides for everyone): while any player in the run has an upgrade choice open or queued, the whole match is paused for everyone until all have picked; each player picks on the game's own panel. `false` = no pause, the compact panel below |
+| `[Coop] UpgradeSelectionPause` | `true` | Host (decides for everyone): while any player in the run has an upgrade choice open or queued, the whole match is paused for everyone until all have picked; each player picks on the game's own panel. The host's **F4** lets the match go on at once (the open choices stay open, without the pause). `false` = no pause, the compact panel below |
+| `[Coop] UpgradePauseMaxSeconds` | `60` | Host: the longest one player's upgrade choice holds the match (counted again from each pick); after that the others play on while that player still picks, without a pause. A player who is down doesn't hold it either. `0` = no limit |
 | `[Debug] LevelUpFullPanel` | `false` | With `UpgradeSelectionPause = false`: the game's full-screen upgrade panel instead of the compact one (no pause either) |
 | `[Coop] LevelUpPanelPosition` | `Top` | Where the compact upgrade panel sits: `Top` (above your character), or `Bottom`, `BottomLeft` or `BottomRight` (just above the health bar) |
 | `[Coop] LevelUpOverlayScale` | `0.6` | Size of the compact upgrade panel (`1` = the game's size); it also shrinks to fit the screen |
@@ -105,7 +106,7 @@ Next, in order (details in [`docs/roadmap.md`](docs/roadmap.md)):
 | `[Coop] CrusadeMapVote` | `true` | Host: the next Crusade map is voted (most votes wins, a tie goes to the host's vote); `false` = only the host chooses |
 | `[Coop] CrusadeMapVoteSeconds` | `30` | Host: after this long the map with the most votes wins even if not everyone voted (the host can also click its own vote again to decide at once) |
 | `[Coop] TaskBossSpawnDistance` | `0.4` | Host, Crusade map tasks that summon bosses: how far from the task's marker they come out, as a fraction of the game's distance (`1` = the game's: off screen, all around) |
-| `[Gameplay] HoldToDash` | `true` | Hold the dash key (or the mouse-dash button) to keep dashing whenever a charge is back |
+| `[Gameplay] HoldToDash` | `true` | In co-op, hold the dash key (or the mouse-dash button) to keep dashing whenever a charge is back (single player is left as the game has it) |
 | `[Gameplay] HoldToDashDelay` | `0.25` | Seconds the key must be held before the repeat starts, so a tap stays one dash |
 | `[Coop] ChestOpenBonusPerPlayer` | `0.5` | Host: extra opening speed for chests and ore per extra player standing on them (2 players x1.5, 3 x2, at most x3); `0` = same speed as alone |
 | `[Coop] LobbyType` | `FriendsOnly` | `Public` if friends of guests can't join |

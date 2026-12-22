@@ -516,18 +516,99 @@ public static class EnemyStatusSync
 
     private static readonly Entry Incoming = new();
 
+    // Bounds of what comes off the wire (one entry = what one player added to one enemy in 0.1 s). Generous next to
+    // the game's numbers; they only keep a bad or hostile packet from healing enemies, overflowing their health or
+    // making a DoT tick every frame. An entry with a non-finite number is dropped whole.
+    private const int MaxStacksPerEntry = 1000;      // burn / bleed / poison / doom / brittle stacks and count statuses
+    private const float MaxDamagePerTick = 1e9f;     // |DoT / brittle damage| per tick of one entry's stacks
+    private const float MaxDoomDamage = 1e10f;       // |doom damage| stored by one entry
+    private const float MaxStatusSeconds = 60f;      // wound left, doom timer
+    private const float MinTickTimer = 0.05f, MaxTickTimer = 10f; // DoT tick intervals
+    private const float MaxDoomPercent = 1000f, MaxDoomTargets = 50f;
+    private const byte MaxPoisonExtraSpread = 10;
+
+    private static float Damage(float v, float max) => Mathf.Clamp(v, -max, 0f); // the game's sign: damage is negative
+    private static int Stacks(int n) => Mathf.Clamp(n, 0, MaxStacksPerEntry);
+    private static float Timer(float t) => t > 0f ? Mathf.Clamp(t, MinTickTimer, MaxTickTimer) : 0f; // 0: not applied
+    private static float Seconds(float t) => t > 0f ? Mathf.Min(t, MaxStatusSeconds) : 0f;              // 0: not applied
+
+    /// <summary>Clamps a received entry in place. False: a number in it isn't finite, drop it.</summary>
+    private static bool Sanitize(Entry e)
+    {
+        uint m = e.Mask;
+        if ((m & MBurn) != 0)
+        {
+            if (!float.IsFinite(e.BurnD) || !float.IsFinite(e.BurnChance)) return false;
+            e.BurnN = Stacks(e.BurnN);
+            e.BurnD = Damage(e.BurnD, MaxDamagePerTick);
+            e.BurnChance = Mathf.Clamp01(e.BurnChance);
+        }
+        if ((m & MBleed) != 0)
+        {
+            if (!float.IsFinite(e.BleedD)) return false;
+            e.BleedN = Stacks(e.BleedN);
+            e.BleedD = Damage(e.BleedD, MaxDamagePerTick);
+        }
+        if ((m & MPoison) != 0)
+        {
+            if (!float.IsFinite(e.PoisonD) || !float.IsFinite(e.PoisonChance)) return false;
+            e.PoisonN = Stacks(e.PoisonN);
+            e.PoisonD = Damage(e.PoisonD, MaxDamagePerTick);
+            e.PoisonChance = Mathf.Clamp01(e.PoisonChance);
+            if (e.PoisonExtra > MaxPoisonExtraSpread) e.PoisonExtra = MaxPoisonExtraSpread;
+        }
+        if ((m & MDoom) != 0)
+        {
+            var mods = e.DoomMods;
+            if (!float.IsFinite(e.DoomD) || !float.IsFinite(e.DoomLeft) || !float.IsFinite(mods.AreaDamageIncreasePercent)
+                || !float.IsFinite(mods.IncreaseAreaDamageSizePercent) || !float.IsFinite(mods.TargetsToApplyDoomOnHit)
+                || !float.IsFinite(mods.ChanceToDealInstantlyDamage) || !float.IsFinite(mods.InstantlyDamagePercent)) return false;
+            e.DoomN = Stacks(e.DoomN);
+            e.DoomD = Damage(e.DoomD, MaxDoomDamage);
+            e.DoomLeft = Seconds(e.DoomLeft);
+            mods.AreaDamageIncreasePercent = Mathf.Clamp(mods.AreaDamageIncreasePercent, 0f, MaxDoomPercent);
+            mods.IncreaseAreaDamageSizePercent = Mathf.Clamp(mods.IncreaseAreaDamageSizePercent, 0f, MaxDoomPercent);
+            mods.TargetsToApplyDoomOnHit = Mathf.Clamp(mods.TargetsToApplyDoomOnHit, 0f, MaxDoomTargets);
+            mods.ChanceToDealInstantlyDamage = Mathf.Clamp01(mods.ChanceToDealInstantlyDamage);
+            mods.InstantlyDamagePercent = Mathf.Clamp(mods.InstantlyDamagePercent, 0f, MaxDoomPercent);
+            e.DoomMods = mods;
+        }
+        if ((m & MBrittle) != 0)
+        {
+            if (!float.IsFinite(e.BrittleD)) return false;
+            e.BrittleN = Stacks(e.BrittleN);
+            e.BrittleD = Damage(e.BrittleD, MaxDamagePerTick);
+        }
+        if ((m & MWound) != 0)
+        {
+            if (!float.IsFinite(e.WoundLeft)) return false;
+            e.WoundLeft = Seconds(e.WoundLeft);
+        }
+        if ((m & MTimers) != 0)
+        {
+            if (!float.IsFinite(e.TBurn) || !float.IsFinite(e.TBleed) || !float.IsFinite(e.TPoison)) return false;
+            e.TBurn = Timer(e.TBurn);
+            e.TBleed = Timer(e.TBleed);
+            e.TPoison = Timer(e.TPoison);
+        }
+        for (int k = 0; k < CountKinds; k++) e.Counts[k] = Stacks(e.Counts[k]);
+        return true;
+    }
+
     /// <summary>Host: statuses a guest added to its puppets. Applied to our enemies and relayed to the other guests.</summary>
     public static void OnClientEnemyStatus(NetDataReader r)
     {
-        int count = r.GetUShort();
+        int count = Math.Min((int)r.GetUShort(), MaxEntriesPerPacket); // senders never put more in one packet
         byte from = PacketRouter.From;
+        if (!CoopRole.IsHostSide || from >= Players.MaxSlots || from == Players.MySlot || !Players.IsPresent(from)) return;
         for (int i = 0; i < count; i++)
         {
             var e = Incoming;
             e.Clear();
             ReadEntry(r, e);
-            if (!CoopRole.IsHostSide || !_ok) continue;
+            if (!_ok) continue;
             _recvEntries++;
+            if (!Sanitize(e)) { _rejected++; continue; }
             if (!HostEnemySync.TryGet(e.NetId, out var ent) || ent == null) { _unknown++; continue; }
             if (!Apply(ent, e, from, authoritative: true)) continue; // already dying: the hit that put it there killed it
             e.Mask &= ~MTimers;
@@ -538,22 +619,28 @@ public static class EnemyStatusSync
     /// <summary>Client: statuses the host's enemies got from anyone else, shown on our puppets.</summary>
     public static void OnEnemyStatus(NetDataReader r)
     {
-        int count = r.GetUShort();
+        int count = Math.Min((int)r.GetUShort(), MaxEntriesPerPacket); // senders never put more in one packet
+        if (NetworkManager.Role != NetRole.Client || PacketRouter.From != Players.HostSlot) return; // host only
         for (int i = 0; i < count; i++)
         {
             var e = Incoming;
             e.Clear();
             ReadEntry(r, e);
-            if (!CoopRole.IsClientSide || !_ok) continue;
+            if (!_ok) continue;
             _recvEntries++;
+            if (!Sanitize(e)) { _rejected++; continue; }
             var puppet = ClientPuppets.TryGetLivePuppet(e.NetId);
             if (puppet == null) { _unknown++; continue; } // died (or out of view) before this arrived
             Apply(puppet, e, Players.HostSlot, authoritative: false);
         }
     }
 
-    private static float PerStack(float damagePerTick, int stacks, float multiplier) =>
-        stacks > 0 && multiplier > 1e-6f ? damagePerTick / (stacks * multiplier) : 0f;
+    private static float PerStack(float damagePerTick, int stacks, float multiplier)
+    {
+        if (stacks <= 0 || !(multiplier > 1e-6f)) return 0f;
+        float v = damagePerTick / (stacks * multiplier);
+        return float.IsFinite(v) ? Damage(v, MaxDamagePerTick) : 0f;
+    }
 
     /// <summary>The stacks of another player, straight into the collections (what ApplyEffects would add, without its
     /// attacker, procs and instant damage, which the applying side already had).</summary>
@@ -714,6 +801,7 @@ public static class EnemyStatusSync
     private static float _flushTimer, _telemetryTimer;
     private static int _captured, _sentEntries, _packets, _sentBytes, _recvEntries, _applied, _unknown, _dead, _spreadSkipped;
     private static int _farSkipped, _visualTicks, _tickSkipped, _errors, _depthLeaks, _described, _noIndex, _overkillSkipped;
+    private static int _rejected; // received entries with a non-finite number
 
     internal static void CountVisualTick() => _visualTicks++;
 
@@ -773,9 +861,9 @@ public static class EnemyStatusSync
                 $"[SoulstoneCoop][statuses] {NetworkManager.Role}: captured={_captured} sentEntries={_sentEntries} packets={_packets} " +
                 $"kB={_sentBytes / 1024f:F1} recv={_recvEntries} applied={_applied} unknown={_unknown} dead={_dead} farSkipped={_farSkipped} " +
                 $"spreadSkipped={_spreadSkipped} visualTicks={_visualTicks} tickSkipped={_tickSkipped} overkillSkipped={_overkillSkipped} " +
-                $"noIndex={_noIndex} errors={_errors} depthLeaks={_depthLeaks}");
+                $"noIndex={_noIndex} rejected={_rejected} errors={_errors} depthLeaks={_depthLeaks}");
         _captured = _sentEntries = _packets = _sentBytes = _recvEntries = _applied = _unknown = _dead = _spreadSkipped = 0;
-        _farSkipped = _visualTicks = _tickSkipped = _depthLeaks = _noIndex = _overkillSkipped = 0;
+        _farSkipped = _visualTicks = _tickSkipped = _depthLeaks = _noIndex = _overkillSkipped = _rejected = 0;
     }
 }
 

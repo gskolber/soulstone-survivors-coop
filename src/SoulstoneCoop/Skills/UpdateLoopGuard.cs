@@ -25,7 +25,13 @@ namespace SoulstoneCoop.Skills;
 /// So this is containment and diagnosis for the loops replicas live in, not a proven cure for one specific loop: a
 /// loop that fails every frame no longer takes the rest of the frame down with it, and the log names it.
 ///
-/// Each loop below gets a Harmony finalizer. In co-op (in solo nothing changes) an exception thrown inside it:
+/// Single player: the finalizers are only installed when the first other player connects (NetworkManager.PeerConnected;
+/// replicas only exist with someone else in the session), so a game that never joins a co-op session runs its loops
+/// exactly as shipped, with no Il2CppInterop trampoline on them at all. Installing them then is safe: PeerConnected
+/// fires from CoopBehaviour.Update (NetworkManager.PollEvents), never from inside GameLoop.Update. Once installed they
+/// stay for the rest of that launch (no unpatching mid-run); outside a session the finalizer is inert: it hands the
+/// exception back untouched, no logging, no sweep.
+/// Each loop below gets a Harmony finalizer. In a co-op session an exception thrown inside it:
 ///   - is logged once per system and message, with the game's stack (which OnUpdate threw), then counted (one summary
 ///     line every 10 s while it repeats);
 ///   - is swallowed, so GameLoop.Update goes on with the next system: everybody's auto-cast keeps running;
@@ -68,7 +74,28 @@ public static class UpdateLoopGuard
     private static float _summaryAt;
     private static int _handlerErrors;
 
-    internal static void ApplyPatches(Harmony harmony)
+    private static Harmony? _harmony;
+    private static bool _armed, _installed;
+
+    /// <summary>Plugin.Load: nothing is patched yet; the guard goes in when the first other player connects.</summary>
+    internal static void Arm(Harmony harmony)
+    {
+        _harmony = harmony;
+        if (_armed) return;
+        _armed = true;
+        NetworkManager.PeerConnected += _ => InstallOnce();
+        Plugin.StaticLog.LogInfo($"{Tag} Armed: the update loops get their guard when the first other player connects (single player: not installed).");
+    }
+
+    private static void InstallOnce()
+    {
+        if (_installed || _harmony == null) return;
+        _installed = true;
+        try { ApplyPatches(_harmony); }
+        catch (Exception ex) { Plugin.StaticLog.LogError($"{Tag} Installing the guard: {ex}"); }
+    }
+
+    private static void ApplyPatches(Harmony harmony)
     {
         int ok = 0, missing = 0, failed = 0;
         var finalizer = new HarmonyMethod(typeof(UpdateLoopGuard), nameof(Finalizer));
@@ -95,7 +122,7 @@ public static class UpdateLoopGuard
     public static Exception? Finalizer(Exception? __exception, MethodBase __originalMethod)
     {
         if (__exception == null) return null;
-        if (NetworkManager.Role == NetRole.None) return __exception; // solo: exactly the game's own behaviour
+        if (!CoopRole.IsHostSide && !CoopRole.IsClientSide) return __exception; // no co-op session: inert, handed back as is
         try { OnCaught(__originalMethod, __exception); }
         catch (Exception ex) { if (_handlerErrors++ < 5) Plugin.StaticLog.LogError($"{Tag} Handling an exception: {ex.Message}"); }
         return null;

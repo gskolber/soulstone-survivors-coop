@@ -111,11 +111,43 @@ public static partial class PassiveObjectSync
         _assistRecv++;
         if (owner != Players.MySlot) return; // another player's crystal (relayed to everyone)
         byte from = PacketRouter.From;
-        if (!Helpers.TryGetValue(id, out var set)) Helpers[id] = set = new Dictionary<byte, float>();
+        if (from >= Players.MaxSlots || from == Players.MySlot || !Players.IsPresent(from)) return;
+        if (!Helpers.TryGetValue(id, out var set))
+        {
+            // Only ids of crystals we really own make an entry (any id off the wire used to): at most one per object of ours.
+            if (!on || !OwnsCrystal(id) || Helpers.Count >= MaxOwned) return;
+            Helpers[id] = set = new Dictionary<byte, float>();
+        }
         bool had = set.ContainsKey(from);
         if (on) set[from] = Time.unscaledTime; else set.Remove(from);
         if (had != on)
             Plugin.StaticLog.LogInfo($"[SoulstoneCoop][passives] {CoopSession.NameOf(from)} {(on ? "stands on" : "left")} our Machine Spirit crystal #{id}.");
+    }
+
+    private static bool OwnsCrystal(ushort id)
+    {
+        foreach (var o in Own.Values)
+        {
+            if (o.Id != id) continue;
+            try { return CrystalOf(o) != null; }
+            catch { return false; }
+        }
+        return false;
+    }
+
+    private static float _helpersPruneAt;
+
+    /// <summary>Entries of crystals we no longer own (mined out, gone with the stage) go.</summary>
+    private static void PruneHelpers(float now)
+    {
+        if (Helpers.Count == 0 || now < _helpersPruneAt) return;
+        _helpersPruneAt = now + 5f;
+        foreach (var id in Helpers.Keys.ToList())
+        {
+            bool owned = false;
+            foreach (var o in Own.Values) if (o.Id == id) { owned = true; break; }
+            if (!owned) Helpers.Remove(id);
+        }
     }
 
     private static MachineSpiritMineral? CrystalOf(Owned o)
@@ -153,6 +185,7 @@ public static partial class PassiveObjectSync
     private static void AssistOwnerTick()
     {
         float now = Time.unscaledTime;
+        PruneHelpers(now);
         // Who is helping right now, per crystal.
         foreach (var o in Own.Values)
         {
