@@ -12,7 +12,7 @@ public class Plugin : BasePlugin
     public const string PluginGuid = "com.kolber.soulstonecoop";
     public const string PluginName = "Soulstone Coop";
     // Checked in the connection handshake (phase 6): host and client must match exactly.
-    public const string PluginVersion = "1.7.0";
+    public const string PluginVersion = "1.11.0";
 
     internal static ManualLogSource StaticLog = null!;
     internal static BepInEx.Configuration.ConfigEntry<bool> AutoHost = null!;
@@ -27,6 +27,7 @@ public class Plugin : BasePlugin
     internal static BepInEx.Configuration.ConfigEntry<float> EnemyScalePerPlayer = null!;
     internal static BepInEx.Configuration.ConfigEntry<float> ReplicaCastRadius = null!;
     internal static BepInEx.Configuration.ConfigEntry<float> ChestOpenBonusPerPlayer = null!;
+    internal static BepInEx.Configuration.ConfigEntry<float> TaskAreaEmptySeconds = null!; // 1.9.0
 
     /// <summary>Phase 9: who may join the Steam lobby ([Coop] LobbyType).</summary>
     public enum SteamLobbyType { FriendsOnly, Public, Private }
@@ -40,6 +41,12 @@ public class Plugin : BasePlugin
         Ui.Loc.Init(Config); // docs/i18n-notas.md
         Ui.UpdateCheck.Bind(Config); // 1.0: "new version" notice
         Ui.PartyHud.Bind(Config); // issue #7: party panel
+        // 1.11.0
+        Loot.LootSync.Bind(Config);             // [Coop] SharedXpBonus
+        Ui.TeamXpHud.Bind(Config);              // [Coop] TeamXpHud
+        Modes.CrusadeSync.BindVote(Config);     // [Coop] CrusadeMapVote, CrusadeMapVoteSeconds
+        Modes.CrusadeTaskBosses.Bind(Config);   // [Coop] TaskBossSpawnDistance
+        DashRepeat.Bind(Config);                // [Gameplay] HoldToDash, HoldToDashDelay
 
         AutoHost = Config.Bind("Debug", "AutoHost", false,
             "Start hosting automatically when the main menu opens (instead of the Co-op panel).");
@@ -82,6 +89,11 @@ public class Plugin : BasePlugin
             "Host: chests and ore open faster with more players standing on them: + this much speed for each extra player " +
             "(0.5: 2 players x1.5, 3 players x2, at most x3). 0 = the same speed as alone.",
             new BepInEx.Configuration.AcceptableValueRange<float>(0f, 2f)));
+        TaskAreaEmptySeconds = Config.Bind("Coop", "TaskAreaEmptySeconds", 5f, new BepInEx.Configuration.ConfigDescription(
+            "Host, Crusade map tasks: the ring around a running task doesn't hold anyone in co-op. When nobody is inside it, " +
+            "this many seconds count down (paused while someone is back in, never refilled); at 0 the task goes back to its " +
+            "marker and its enemies are removed.",
+            new BepInEx.Configuration.AcceptableValueRange<float>(1f, 60f)));
         _simLatency = simLatency.Value;
         _simJitter = simJitter.Value;
         _simLoss = simLoss.Value;
@@ -96,6 +108,8 @@ public class Plugin : BasePlugin
         // Chests and ore for every player: patched by hand, each patch on its own (a failure only turns that part off).
         try { Loot.ChestSync.ApplyPatches(harmony); }
         catch (System.Exception ex) { Log.LogError($"Chest sync patches: {ex}"); }
+        // 1.11.0: guests' map progress (and curses) saved with the host's.
+        Enemies.ObjectiveSync.ApplyPatches(harmony);
         // Regular enemies' attack animations on the guests: by hand too.
         Enemies.EnemyAttackAnims.ApplyPatch(harmony);
         // Each one patches by hand inside its own try/catch: a failure only turns that feature off.
@@ -104,6 +118,12 @@ public class Plugin : BasePlugin
         Enemies.HostHazards.ApplyPatches(harmony);
         Summons.CompanionFolderCapturePatch.Apply(harmony);
         AscensionFx.ApplyPatches(harmony);
+        // 1.11.0: the Crusade map vote and the task bosses next to their summoner (each patch in its own try/catch).
+        Modes.CrusadeSync.ApplyVotePatches(harmony);
+        Modes.CrusadeTaskBosses.ApplyPatch(harmony);
+        // 1.10.0 (issue #8): one update loop's exception no longer stops the rest of GameLoop.Update (and the auto-cast).
+        if (!AutoTest.CoopAutoTest.NoLoopGuard) Skills.UpdateLoopGuard.ApplyPatches(harmony);
+        else Log.LogWarning("[SoulstoneCoop][loopguard] NOT installed (--coop-no-loopguard, test only).");
 
         // Patched by hand: its by-value struct parameter (EntityByEnemyPrefabData) is the kind of signature
         // Il2CppInterop trampolines can choke on, and a failure here must not take the other patches down.
@@ -187,6 +207,7 @@ public class Plugin : BasePlugin
         Ui.UiShot.ParseArgs(args);
         Ui.PartyShot.ParseArgs(args); // issue #7, debug
         Ui.MobShot.ParseArgs(args); // issues #6 and #3, debug
+        AutoTest.CoopAutoTest.ParseArgs(args); // 1.10.0, test only: scripted co-op session (tools/test-local.ps1 -AutoTest)
         if (HostArg || ConnectAddressArg != null || FakeVersionArg != null || NameArg != null || TestKeysArg)
             Log.LogInfo($"Launch args: host={HostArg} connect={ConnectAddressArg ?? "-"} fakeVersion={FakeVersionArg ?? "-"} name={NameArg ?? "-"} testKeys={TestKeysArg}");
     }

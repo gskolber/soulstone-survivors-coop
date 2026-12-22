@@ -43,6 +43,8 @@ public enum PacketType : byte
     // 70-79: small pending items (docs/pendencias-notas.md)
     GodCast = 70,      // host -> client: the God-Entity cast a meteor, replayed visual-only on the RemoteCaster (ReliableUnordered)
     ProxyStatus = 71,  // host -> client: a status/stun applied to the client's proxy, replayed on the local player (ReliableUnordered)
+    EnemyStatus = 72,       // host -> client: statuses others added to enemies near that client, mirrored on its puppets, ~10 Hz (ReliableUnordered)
+    ClientEnemyStatus = 73, // client -> host: statuses the client added to its puppets, applied to the real enemies, ~10 Hz (ReliableUnordered)
     // 90-99: portals (docs/portais-notas.md)
     PortalTransition = 90, // host -> client: the host took the Endless/BossRush portal (with the map it drew) or restarted: follow it (ReliableOrdered)
     PortalRequest = 91,    // client -> host: the client walked into the Endless/BossRush portal; the host decides (ReliableOrdered)
@@ -52,6 +54,9 @@ public enum PacketType : byte
     Welcome = 102,     // host -> new client, first packet: yourSlot u8 | maxPlayers u8 | n u8 | n * slot u8 (the other clients)
     PlayerLeft = 103,  // host -> clients: slot u8 left the session (ReliableOrdered, before the slot is handed out again)
     PauseOverride = 104, // host -> clients: mask u8 of the players whose pause the host lifted (Esc closed on the host, or F4) (ReliableOrdered)
+    // 1.10.0, issue #13: the upgrade-selection pause (Net/UpgradePause). New types, nothing above changed.
+    UpgradeState = 105,   // client -> host: run i32 | stage i32 | seq u16 | pending u8 | queued u8: the client's own upgrade selection, on change + every 2 s in a run (ReliableOrdered, not relayed)
+    UpgradeBarrier = 106, // host -> clients: run i32 | stage i32 | seq u16 | mask u16 (players with a pending selection) | flags u8 (1 = upgrade pause on), on change + every 2 s + to a newcomer (ReliableOrdered)
     // 125-129: issue #7, party panel (docs/issue7-notas.md)
     PartyStatus = 125, // either way: sender's level u16 | xp progress u8 (/255) | death guards u8, on change at <= 4 Hz + every 2 s (ReliableOrdered)
     // 130-139: chests, ore and map task markers for every player (docs/baus-notas.md, docs/tarefas-mapa-notas.md)
@@ -59,6 +64,20 @@ public enum PacketType : byte
     RewardDespawn = 131,  // host -> clients: that chest is gone: id u16 | opened u8 (ReliableOrdered, after the opening's LootDrop)
     RewardStates = 132,   // host -> clients: count u8 | count * (id u16, progress f32, players u8, speed f32), ~10 Hz while in use (Sequenced)
     RewardPresence = 133, // client -> host: the client's player stands on (1) / left (0) chest id u16 (ReliableOrdered)
+    MasteryBossPhase = 152, // host -> clients, 1.8.0: the main boss started a phase transition (intro, portal...): kind u8 (0 initial, 1 intermediate, 2 final) | index u8 (ReliableOrdered)
+    MasteryRunePresence = 151, // guest -> host, 1.8.0: our player is on (1) / off (0) the Mastery rune, on change + every 1 s while on (ReliableOrdered)
+    CrusadeRunePresence = 170, // guest -> host, 1.9.0: our player is on/off a Crusade lobby titan blood rune: index u8 | on u8 (ReliableOrdered)
+    CrusadeLobbyState = 169, // host -> clients, 1.9.0: Crusade lobby: portal taken u8 | runes u8 | runes * (on u8 | timer f32 | active u8), on change + every 2 s (ReliableOrdered)
+    CrusadeTriggerPresence = 168, // guest -> host, 1.9.0: our player is on/off the Crusade boss door (0) or room entrance (1): which u8 | on u8 (ReliableOrdered)
+    CrusadeMapState = 167,   // host -> clients, 1.9.0: key fragments i32 | door state u8 | door time f32 | room state u8 | room time f32 | kill id str | total i32 | current i32, on change + every 2 s (ReliableOrdered)
+    CrusadeDebugJump = 166,  // host -> clients, 1.9.0 test key F8 (Crusade): go to the boss door: pos 3f (ReliableOrdered)
+    CrusadeDoorState = 165,  // host -> clients, 1.9.0: the Crusade boss door's holders active u8 (1 colliders, 2 room obstacles, 4 arena obstacles), on change + every 3 s (ReliableOrdered)
+    TaskAreaCountdown = 164, // host -> clients, 1.9.0: a running task's area is empty: seconds left u8 | reset u8 (0 s: it went back to its marker) (ReliableOrdered)
+    CrusadeBarrier = 163,    // host -> clients, 1.9.0: a Crusade player barrier (task area, boss room) went up/down: id u16 | on u8 | free u8 (task area: holds nobody) | name str | task address str | pos 3f | rot 4f | center 3f | radius f32 (ReliableOrdered)
+    CrusadeChoosing = 162,   // host -> clients, 1.9.0: the host's Crusade map selection just opened (no payload) (ReliableOrdered)
+    CrusadePortalRequest = 161, // guest -> host, 1.9.0: our player walked into a Crusade portal: portal u8 (Modes.CrusadePortal) (ReliableOrdered)
+    CrusadeTransition = 160, // host -> clients, 1.9.0: the host's Crusade scene change: map str | delay f32 | clearLoad u8 | viaPanel u8 | run id i32 | stage i32 (ReliableOrdered)
+    MasteryState = 150,   // host -> clients, 1.8.0: Mastery match: cycle i32 | cycles i32 | rune triggers i32 | main boss net id u16 | kills 3 x i32, on change + every 2 s (ReliableOrdered)
     TaskObjective = 135,    // host -> clients: running map tasks' objectives: count u8 | count * (id u16 | kind u8 | objectiveId str | total f32 | current f32 | flags u8), 2 Hz (ReliableOrdered)
     TaskTriggerSpawn = 134, // host -> clients: a map task's start marker is up: id u16 (shared with chests) | marker name, task address (str) | difficulty u8 | pos 3f | rot 4f | progress f32 | players u8 (ReliableOrdered)
     // 140-149: partners' skills, what the cast doesn't carry (docs/proximos-investigacao.md)
@@ -71,6 +90,12 @@ public enum PacketType : byte
     PassiveMaterials = 148, // either way, 1.5.0: animated shader values of one passive object: id u16 | count u8 | count * (renderer path hash u32 | property name hash u32 | color u8 | f32 or 4 f32), on change 5 Hz + full every 3 s (ReliableOrdered)
     PassiveAnims = 149,    // either way, 1.6.0: animator states of one passive object: id u16 | count u8 | count * (animator path hash u32 | layer u8 | state full path hash i32 | normalized time f32 | speed f32), on change 5 Hz + full every 3 s (ReliableOrdered)
     AscensionFx = 146,     // either way: one effect of the sender's ascension / mechanic (VFX, sound, world light), see AscensionFx (ReliableUnordered)
+    // 180-189: 1.11.0
+    PassiveAssist = 180,      // either way: our player stands on (1) / left (0) another player's Machine Spirit crystal: owner slot u8 | id u16 | on u8, on change + every 1 s while on (ReliableOrdered, relayed)
+    XpBonus = 181,            // either way: the sender's XP multiplier f32 (the game's, all its XP upgrades) | flags u8 (1 = [Coop] SharedXpBonus on, the host's counts), on change + every 5 s (ReliableOrdered, relayed)
+    CrusadeVoteOptions = 182, // host -> clients: the Crusade map vote's ballot: session u8 | seconds u8 | count u8 | count * map id str (ReliableOrdered)
+    CrusadeVote = 183,        // guest -> host: our vote: session u8 | map id str (ReliableOrdered)
+    CrusadeVoteState = 184,   // host -> clients: the votes: session u8 | decided u8 | winner str | count u8 | count * (slot u8 | map id str) (ReliableOrdered)
     SkillAlwaysOn = 141,   // either way: the sender's always-on skills (rotating shields): count u8 | count * (key, type, level, extra, speed, cooldown, scale), on change + every 3 s (ReliableOrdered)
 }
 
@@ -94,6 +119,7 @@ public static class PacketRouter
         PacketType.ModelState or PacketType.PassiveSpawn or PacketType.PassiveDespawn or PacketType.PassiveParts or PacketType.PassiveMaterials or PacketType.PassiveAnims => DeliveryMethod.ReliableOrdered,
         PacketType.PassiveStates => DeliveryMethod.Sequenced,
         PacketType.AscensionFx => DeliveryMethod.ReliableUnordered,
+        PacketType.PassiveAssist or PacketType.XpBonus => DeliveryMethod.ReliableOrdered, // 1.11.0
         PacketType.SummonSpawn or PacketType.SummonDespawn => DeliveryMethod.ReliableOrdered,
         PacketType.SummonStates => DeliveryMethod.Sequenced,
         // Positions go in the host's PlayersState (one packet per tick); damage, ClientState, requests: host only.
@@ -174,6 +200,12 @@ public static class PacketRouter
             case PacketType.PauseOverride:
                 PauseSync.OnPauseOverride(reader);
                 break;
+            case PacketType.UpgradeState:
+                UpgradePause.OnUpgradeState(reader);
+                break;
+            case PacketType.UpgradeBarrier:
+                UpgradePause.OnUpgradeBarrier(reader);
+                break;
             case PacketType.PlayerState:
                 PlayerSync.OnPlayerStateReceived(reader);
                 break;
@@ -218,6 +250,12 @@ public static class PacketRouter
                 break;
             case PacketType.ProxyStatus:
                 Enemies.ProxyStatusForward.OnProxyStatus(reader);
+                break;
+            case PacketType.EnemyStatus:
+                Enemies.EnemyStatusSync.OnEnemyStatus(reader);
+                break;
+            case PacketType.ClientEnemyStatus:
+                Enemies.EnemyStatusSync.OnClientEnemyStatus(reader);
                 break;
             case PacketType.EnemySnapshot:
                 Enemies.ClientPuppets.OnSnapshot(reader, reader.RawDataSize);
@@ -270,11 +308,68 @@ public static class PacketRouter
             case PacketType.TaskObjective:
                 Loot.TaskObjectiveSync.OnPacket(reader);
                 break;
+            case PacketType.MasteryState:
+                Modes.MasterySync.OnState(reader);
+                break;
+            case PacketType.MasteryBossPhase:
+                Modes.MasterySync.OnBossPhase(reader);
+                break;
+            case PacketType.MasteryRunePresence:
+                Modes.MasterySync.OnRunePresence(reader);
+                break;
+            case PacketType.CrusadeTransition:
+                Modes.CrusadeSync.OnTransition(reader);
+                break;
+            case PacketType.CrusadePortalRequest:
+                Modes.CrusadeSync.OnPortalRequest(reader);
+                break;
+            case PacketType.CrusadeChoosing:
+                Modes.CrusadeSync.OnChoosing(reader);
+                break;
+            case PacketType.CrusadeBarrier:
+                Modes.CrusadeSync.OnBarrier(reader);
+                break;
+            case PacketType.TaskAreaCountdown:
+                Modes.CrusadeSync.OnTaskAreaCountdown(reader);
+                break;
+            case PacketType.CrusadeDoorState:
+                Modes.CrusadeSync.OnDoorState(reader);
+                break;
+            case PacketType.CrusadeDebugJump:
+                Modes.CrusadeSync.OnDebugJump(reader);
+                break;
+            case PacketType.CrusadeMapState:
+                Modes.CrusadeSync.OnMapState(reader);
+                break;
+            case PacketType.CrusadeTriggerPresence:
+                Modes.CrusadeSync.OnTriggerPresence(reader);
+                break;
+            case PacketType.CrusadeLobbyState:
+                Modes.CrusadeSync.OnLobbyState(reader);
+                break;
+            case PacketType.CrusadeRunePresence:
+                Modes.CrusadeSync.OnRunePresence(reader);
+                break;
             case PacketType.LootDrop:
                 Loot.LootSync.OnLootDrop(reader);
                 break;
             case PacketType.XpShare:
                 Loot.LootSync.OnXpShare(reader);
+                break;
+            case PacketType.XpBonus:
+                Loot.LootSync.OnXpBonus(reader);
+                break;
+            case PacketType.PassiveAssist:
+                Summons.PassiveObjectSync.OnAssist(reader);
+                break;
+            case PacketType.CrusadeVoteOptions:
+                Modes.CrusadeSync.OnVoteOptions(reader);
+                break;
+            case PacketType.CrusadeVote:
+                Modes.CrusadeSync.OnVote(reader);
+                break;
+            case PacketType.CrusadeVoteState:
+                Modes.CrusadeSync.OnVoteState(reader);
                 break;
             case PacketType.Hello:
                 Lobby.CoopSession.OnHello(reader);

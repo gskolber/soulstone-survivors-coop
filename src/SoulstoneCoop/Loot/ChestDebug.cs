@@ -38,6 +38,9 @@ public static class ChestDebug
         catch (Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop][debug] F3: {ex}"); }
     }
 
+    /// <summary>Test script (AutoTest): the F3 spawn.</summary>
+    internal static void DebugSpawn() => Spawn();
+
     private static void Spawn()
     {
         var local = GameState.LocalPlayerEntity;

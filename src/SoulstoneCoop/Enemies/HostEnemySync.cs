@@ -98,20 +98,48 @@ public static class HostEnemySync
 
     /// <summary>Phase 4D: minerals / healing crystals (and maybe pillars) are not on the enemy team, so IsTrackable
     /// skips them (first test: the F7 mineral never reached the client). Track a non-allied, non-player entity when its
-    /// prefab lives under Resources/Minerals or Resources/Pillars; log every other untracked name once.</summary>
+    /// prefab lives under Resources/Minerals or Resources/Pillars, or is the healing crystal; log every other untracked
+    /// name once.
+    /// 1.10.0: minerals (CommonCopper-Ore...) and healing crystals (Heal-Crystal) have no TeamComponent at all
+    /// (seen in the game: team none, not in EntityRegistry): the old "team == null: not tracked" left them out, so
+    /// guests never saw, broke or picked up any of them (their own spawners are off, ClientSpawnBlock).</summary>
     private static bool IsNeutralSpecial(Entity e)
     {
         if (e == null || e.IsPlayer()) return false;
         var team = e._team;
-        if (team == null || ((int)team.Team & 3) != 0) return false; // Players | Summons
+        if (team != null && ((int)team.Team & 3) != 0) return false; // Players | Summons
         if (e.EntityName == "EntityNameGod" || e == GameManagerUtil.GameData?.GodEntity) return false;
-        string key = EnemyPrefabKeys.HostKeyFor(e, null);
-        bool ok = key.StartsWith(EnemyPrefabKeys.ResPrefix + "Minerals/", StringComparison.OrdinalIgnoreCase)
-               || key.StartsWith(EnemyPrefabKeys.ResPrefix + "Pillars/", StringComparison.OrdinalIgnoreCase);
         string name = EnemyPrefabKeys.StripClone(e.gameObject.name);
+        string key = EnemyPrefabKeys.HostKeyFor(e, null);
+        string? healPath = HealingCrystalPath();
+        if (!key.StartsWith(EnemyPrefabKeys.ResPrefix, StringComparison.Ordinal) && healPath != null
+            && string.Equals(name, EnemyPrefabKeys.StripClone(System.IO.Path.GetFileName(healPath)), StringComparison.OrdinalIgnoreCase))
+            key = EnemyPrefabKeys.ResPrefix + healPath;
+        bool ok = key.StartsWith(EnemyPrefabKeys.ResPrefix + "Minerals/", StringComparison.OrdinalIgnoreCase)
+               || key.StartsWith(EnemyPrefabKeys.ResPrefix + "Pillars/", StringComparison.OrdinalIgnoreCase)
+               || (healPath != null && key.Equals(EnemyPrefabKeys.ResPrefix + healPath, StringComparison.OrdinalIgnoreCase));
         if (LoggedUntracked.Add(name))
-            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][enemies] Host: non-enemy-team entity '{name}' team={team.Team} key={key} -> {(ok ? "tracked" : "not tracked")}");
+            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][enemies] Host: non-enemy-team entity '{name}' team={(team != null ? team.Team.ToString() : "none")} key={key} -> {(ok ? "tracked" : "not tracked")}");
+        if (ok) NeutralKeys[e.Pointer] = key;
         return ok;
+    }
+
+    /// <summary>Keys worked out by IsNeutralSpecial for the entity being set up (the healing crystal's isn't found by
+    /// the generic lookup).</summary>
+    internal static readonly Dictionary<IntPtr, string> NeutralKeys = new();
+
+    private static string? _healPath;
+    private static bool _healPathRead;
+
+    /// <summary>GameManagerHealingCrystalSpawnComponent.PrefabPath (Resources path of the healing crystal).</summary>
+    private static string? HealingCrystalPath()
+    {
+        if (_healPathRead) return _healPath;
+        _healPathRead = true;
+        try { _healPath = GameManagerHealingCrystalSpawnComponent.PrefabPath; } catch { _healPath = null; }
+        if (string.IsNullOrEmpty(_healPath)) _healPath = null;
+        Plugin.StaticLog.LogInfo($"[SoulstoneCoop][enemies] Host: healing crystal prefab path '{_healPath ?? "?"}'.");
+        return _healPath;
     }
 
     /// <param name="realSetup">Entity.Setup's body only runs when HasBeenSetUp was false (Entity.Recycle clears
@@ -153,7 +181,7 @@ public static class HostEnemySync
             NetId = AllocNetId(),
             Entity = e,
             Ptr = e.Pointer,
-            Key = EnemyPrefabKeys.HostKeyFor(e, prefab, ownerNetId),
+            Key = NeutralKeys.TryGetValue(e.Pointer, out var neutralKey) && prefab == null ? neutralKey : EnemyPrefabKeys.HostKeyFor(e, prefab, ownerNetId),
             Tier = tier,
             IsElite = elite,
             HasPrefabType = hasType,

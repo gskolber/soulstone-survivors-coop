@@ -1,6 +1,8 @@
+using HarmonyLib;
 using LiteNetLib;
 using LiteNetLib.Utils;
 using SoulstoneCoop.Net;
+using UnityEngine;
 
 namespace SoulstoneCoop.Enemies;
 
@@ -24,7 +26,18 @@ namespace SoulstoneCoop.Enemies;
 ///   - safety net for "the next kill objective after the bosses": normally the client's own BossSpawnProcessor.OnUpdate
 ///     creates it when the mirrored _pendingBosses hits 0 (phase 4D); if the host already has one, the client has none
 ///     and no boss puppet is alive for 3 s, it calls SurvivorsGameManager.CreateNextProgressionObjective itself.
-/// Layout (after the type byte): 6 x i32 | mainCurrent i32 | mainTotal i32 | hasProgress u8 | progStarting i32 | progTotal i32.
+/// Layout (after the type byte): 6 x i32 | mainCurrent i32 | mainTotal i32 | hasProgress u8 | progStarting i32 | progTotal i32
+/// | mapProgress f32 (1.11.0).
+///
+/// 1.11.0, the curses (Void Fields "abyss curses") were only completed for the host. The game records a map's
+/// progress and its curses at the end of the run, in GameManagerUtil.SaveToProfile -> SaveSurvivorsMapProgressToPlayerProfile
+/// (0x6F19A0, its argument = GetMapProgress() = (CompletedObjectiveProgression + CurrentObjectiveProgression) /
+/// TotalObjectiveProgression): NormalModeCompleteness = max(it, progress), and only when progress reaches 1 the run's
+/// AffixGameplayData.SelectedAffixes (the host's curses here too) go into CompletedAffixes and the curse tiers move on.
+/// That progress counts this machine's own objectives: a guest misses some (a kill objective the host was already past,
+/// caught up by the safety net below; a boss objective whose last puppet still lived at the victory), so it stayed
+/// under 1 and the guest's curses never counted. The host now sends its map progress, and the guest's save uses the
+/// host's when it is higher (GuestMapProgressSavePatch).
 /// </summary>
 public static class ObjectiveSync
 {
@@ -38,12 +51,19 @@ public static class ObjectiveSync
         public int Enemies, Elites, Bosses, Tier, Completed, MainCurrent, MainTotal;
         public bool HasProgress;
         public int ProgStarting, ProgTotal;
+        public float MapProgress; // 1.11.0: GameManagerUtil.GetMapProgress() of the sender, -1 = unknown
 
         public bool SameAs(in State o) =>
             Enemies == o.Enemies && Elites == o.Elites && Bosses == o.Bosses && Tier == o.Tier && Completed == o.Completed &&
             MainCurrent == o.MainCurrent && MainTotal == o.MainTotal && HasProgress == o.HasProgress &&
-            ProgStarting == o.ProgStarting && ProgTotal == o.ProgTotal;
+            ProgStarting == o.ProgStarting && ProgTotal == o.ProgTotal &&
+            Mathf.RoundToInt(MapProgress * 1000f) == Mathf.RoundToInt(o.MapProgress * 1000f);
     }
+
+    // 1.11.0, guest: the host's map progress in this run (for the save at the end of the run).
+    private static float _hostMapProgress = -1f;
+    private static float _hostMapProgressRun = -1f;   // CoopSession.LocalRunStartTime when it was received
+    private static int _mapSaves;
 
     private static State _lastSent;
     private static bool _hasLastSent;
@@ -100,6 +120,8 @@ public static class ObjectiveSync
         _lastRecv = default;
         _missingSince = -1f;
         _hasLastSent = false;
+        // Not the host's map progress: the guest saves it when it goes through the Home portal, which can come after
+        // the host already left its scene. It belongs to our local match (LocalRunStartTime), checked at the save.
     }
 
     private static void HostTick(float dt)
@@ -120,6 +142,7 @@ public static class ObjectiveSync
         w.Put(s.MainCurrent); w.Put(s.MainTotal);
         w.Put(s.HasProgress);
         w.Put(s.ProgStarting); w.Put(s.ProgTotal);
+        w.Put(s.MapProgress);
         NetworkManager.Send(w, DeliveryMethod.ReliableOrdered);
         _lastSent = s;
         _hasLastSent = true;
@@ -138,6 +161,7 @@ public static class ObjectiveSync
         s.Bosses = stats.BossesKilled;
         s.Tier = data.Tier;
         s.Completed = data.Progression != null ? data.Progression.CompletedProgressObjectiveProgression : 0;
+        s.MapProgress = MapProgressOf(data.Progression);
         var main = sgm.MainObjective;
         s.MainCurrent = main != null ? main.Current : -1;
         s.MainTotal = main != null ? main.Total : -1;
@@ -163,12 +187,20 @@ public static class ObjectiveSync
             HasProgress = r.GetBool(),
             ProgStarting = r.GetInt(), ProgTotal = r.GetInt(),
         };
+        s.MapProgress = r.AvailableBytes >= 4 ? r.GetFloat() : -1f;
         if (!CoopRole.IsClientSide) return;
         // Portal/Restart (Lobby.PortalSync): what the host sends from its old scene must not reach our next one.
         if (!Lobby.CoopSession.HostInRun || Lobby.CoopSession.StageTransition) return;
         _recv++;
         _lastRecv = s;
         _hasRecv = true;
+        if (s.MapProgress >= 0f && float.IsFinite(s.MapProgress))
+        {
+            float run = Lobby.CoopSession.LocalRunStartTime;
+            if (!Mathf.Approximately(run, _hostMapProgressRun)) _hostMapProgress = -1f; // a new run: forget the old one
+            _hostMapProgress = Mathf.Max(_hostMapProgress, Mathf.Clamp01(s.MapProgress)); // it only goes up in a run
+            _hostMapProgressRun = run;
+        }
         try { Apply(s); }
         catch (Exception ex)
         {
@@ -204,6 +236,41 @@ public static class ObjectiveSync
         _applied++;
     }
 
+    /// <summary>What GameManagerUtil.GetMapProgress returns (0x6ED540), read without calling it.</summary>
+    private static float MapProgressOf(GameProgressionData? prog)
+    {
+        if (prog == null || prog.TotalObjectiveProgression <= 0f) return -1f;
+        float p = (prog.CompletedObjectiveProgression + prog.CurrentObjectiveProgression) / prog.TotalObjectiveProgression;
+        return float.IsFinite(p) ? p : -1f;
+    }
+
+    /// <summary>1.11.0, guest, prefix of GameManagerUtil.SaveSurvivorsMapProgressToPlayerProfile: the end of a Void Fields
+    /// run saves the map's progress (and, at 1, its curses) with the host's progress when ours fell short.</summary>
+    internal static void OnSaveMapProgress(ref float mapProgress)
+    {
+        if (!CoopRole.IsClientSide) return;
+        if (_hostMapProgress < 0f || !Mathf.Approximately(_hostMapProgressRun, Lobby.CoopSession.LocalRunStartTime)) return;
+        float mine = mapProgress;
+        if (_hostMapProgress <= mine) return;
+        mapProgress = _hostMapProgress;
+        _mapSaves++;
+        Plugin.StaticLog.LogInfo($"[SoulstoneCoop][objectives] Client: map progress saved as the host's {_hostMapProgress:P0} (ours was {mine:P0})" +
+                                 $"{(_hostMapProgress >= 0.999f ? ": the run's curses count for us too" : "")}.");
+    }
+
+    /// <summary>Patched by hand (a float argument; a failure only turns this part off).</summary>
+    internal static void ApplyPatches(Harmony harmony)
+    {
+        try
+        {
+            var target = AccessTools.Method(typeof(GameManagerUtil), nameof(GameManagerUtil.SaveSurvivorsMapProgressToPlayerProfile));
+            if (target == null) throw new MissingMethodException(nameof(GameManagerUtil), nameof(GameManagerUtil.SaveSurvivorsMapProgressToPlayerProfile));
+            harmony.Patch(target, prefix: new HarmonyMethod(typeof(GuestMapProgressSavePatch), nameof(GuestMapProgressSavePatch.Prefix)));
+            Plugin.StaticLog.LogInfo("[SoulstoneCoop][objectives] SaveSurvivorsMapProgressToPlayerProfile patched (guests' curses).");
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop][objectives] Could not patch the map progress save: {ex.Message}"); }
+    }
+
     /// <summary>Safety net for the next kill objective after a boss wave (see the class summary).</summary>
     private static void ClientTick(float dt)
     {
@@ -224,5 +291,15 @@ public static class ObjectiveSync
         sgm!.CreateNextProgressionObjective(completed);
         _catchUps++;
         Plugin.StaticLog.LogInfo($"[SoulstoneCoop][objectives] Client: host has a kill objective and we didn't - created the next one (completed={completed}).");
+    }
+}
+
+/// <summary>1.11.0: ObjectiveSync.OnSaveMapProgress (patched by hand in ObjectiveSync.ApplyPatches).</summary>
+public static class GuestMapProgressSavePatch
+{
+    public static void Prefix(ref float __0)
+    {
+        try { ObjectiveSync.OnSaveMapProgress(ref __0); }
+        catch (Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop] GuestMapProgressSavePatch: {ex.Message}"); }
     }
 }

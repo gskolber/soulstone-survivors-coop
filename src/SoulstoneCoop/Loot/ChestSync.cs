@@ -33,7 +33,9 @@ namespace SoulstoneCoop.Loot;
 ///   - its own InteractableRewardObject.UpdateAll never runs (no local loot, no guardians, no removal): the loot comes
 ///     from the host's ProcessLoot, the guardians as puppets;
 ///   - the copy's trigger shows the host's progress (TimeInteracting and InteractingEntity written before its OnUpdate,
-///     kept below InteractionTime), and its OnTriggerEnter/Exit only say whether our own player is inside;
+///     kept below InteractionTime), and its OnTriggerEnter/Exit only say whether our own player is inside; since 1.11.0
+///     our position inside the trigger's own colliders counts too (InTriggerShape), and a copy whose collider is still
+///     down well after its DelayToEnable gets it brought up (EnsureColliderUp);
 ///   - on RewardDespawn(opened) it plays the opening (ConsumeTrigger) and removes the copy.
 /// If a guest can't find the prefab, it still opens the chest by standing near the spot (FallbackRadius).
 ///
@@ -56,6 +58,9 @@ public static class ChestSync
     private const float ShowCap = 0.97f;            // the guest's copy never completes by itself
     private const float FallbackRadius = 2.2f;      // no copy: "inside" = this close to the chest
     private const float StaleInsideDistance = 8f;   // missed OnTriggerExit (collider gone): we're surely out
+    private const float PlayerRadius = 0.6f;        // 1.11.0: our player's capsule, for the copy's trigger shape
+    private const float ColliderGrace = 5f;         // 1.11.0: after DelayToEnable, the copy's collider must be up
+    private const float NearLogDistance = 2.5f;     // 1.11.0: log once when we stand this close but don't count as on it
     private const float TelemetryInterval = 10f;
     private const int MaxStatesPerPacket = 64;
 
@@ -66,6 +71,9 @@ public static class ChestSync
 
     /// <summary>Something to look at in the per-frame trigger patch (cheap early out for every other trigger).</summary>
     internal static bool Active => Tracked.Count > 0 || Mirrors.Count > 0;
+    /// <summary>Test script: chests / ore tracked here (host) and copies built here (guest).</summary>
+    internal static int TrackedCount => Tracked.Count;
+    internal static int MirrorCount => Mirrors.Count;
 
     public static void Tick(float dt)
     {
@@ -151,6 +159,81 @@ public static class ChestSync
     private static readonly Dictionary<IntPtr, Chest> Tracked = new();          // by reward object / MapTask (Chest.Key)
     private static readonly Dictionary<IntPtr, Chest> TrackedByTrigger = new(); // by its InteractableOneTimeTrigger
     private static readonly Dictionary<IntPtr, MapTask> KnownTasks = new();     // every enabled MapTask (host)
+    private static readonly Dictionary<string, string> SpawnedTaskAddresses = new(); // 1.9.0: task prefab name -> address (cache)
+    private static readonly Dictionary<IntPtr, (Vector3 pos, Quaternion rot)> TaskPoses = new(); // 1.9.0: where each task's marker stood
+
+    /// <summary>1.9.0: where this task's marker stood (Modes.CrusadeSync puts it back there when the task resets).</summary>
+    internal static bool TryGetTaskPose(MapTask task, out Vector3 pos, out Quaternion rot)
+    {
+        pos = default; rot = Quaternion.identity;
+        if (task == null || !TaskPoses.TryGetValue(task.Pointer, out var p)) return false;
+        pos = p.pos; rot = p.rot;
+        return true;
+    }
+
+    /// <summary>The address the guest loads this task from: its metadata's, or the one the spawner loaded it with.</summary>
+    internal static string AddressOf(MapTask? task)
+    {
+        if (task == null) return "";
+        string a = "";
+        try { a = task.TaskMetadata?.TaskAddress ?? ""; } catch { }
+        if (a.Length > 0) return a;
+        string name = "";
+        try
+        {
+            // The spawner's own record of the task (MapTaskInstance): its metadata comes from the task collection, with
+            // the address the task was loaded from. The prefab's TaskMetadata (Crusade maps) has none.
+            name = Enemies.EnemyPrefabKeys.StripClone(task.gameObject.name);
+            var comps = GameManagerUtil.GameData?.GameManagerComponents;
+            if (comps != null)
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    var spawner = comps[i]?.TryCast<GameManagerMapTaskSpawnerComponent>();
+                    var active = spawner?.ActiveTasks;
+                    if (active == null) continue;
+                    for (int k = 0; k < active.Count; k++)
+                    {
+                        var inst = active[k];
+                        if (inst == null || inst.TaskInstance == null || inst.TaskInstance.Pointer != task.Pointer) continue;
+                        string addr = inst.taskMetadata?.TaskAddress ?? "";
+                        if (addr.Length == 0) continue;
+                        if (!SpawnedTaskAddresses.ContainsKey(name))
+                            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][chests] Host: task {name} loaded from '{addr}' (spawner).");
+                        SpawnedTaskAddresses[name] = addr;
+                        return addr;
+                    }
+                }
+            if (SpawnedTaskAddresses.TryGetValue(name, out var s)) return s;
+            // The map collection's task list (MapCollectionSO.MapTasks: what the spawner draws from), by prefab name.
+            string fromList = FindTaskAddressInCollection(name);
+            if (fromList.Length > 0)
+            {
+                Plugin.StaticLog.LogInfo($"[SoulstoneCoop][chests] Host: task {name} is '{fromList}' (map collection).");
+                SpawnedTaskAddresses[name] = fromList;
+                return fromList;
+            }
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Host: address of task {name}: {ex.Message}"); }
+        return "";
+    }
+
+    /// <summary>1.9.0, host: the running task whose player barrier this is (Modes.CrusadeSync), if any.</summary>
+    internal static MapTask? TaskWithBarrier(IntPtr barrier)
+    {
+        foreach (var t in KnownTasks.Values)
+        {
+            if (t == null) continue;
+            try
+            {
+                var b = t.TryCast<MapKillBossesInAreaTask>()?._playerBarrierInstance
+                        ?? t.TryCast<MapKillElitesInAreaTask>()?._playerBarrierInstance
+                        ?? t.TryCast<MapSurviveForSecondsTask>()?._playerBarrierInstance;
+                if (b != null && b.Pointer == barrier) return t;
+            }
+            catch { }
+        }
+        return null;
+    }
 
     /// <summary>The host's MapTasks (TaskObjectiveSync reads their objectives).</summary>
     internal static IEnumerable<MapTask> HostTasks => KnownTasks.Values;
@@ -270,7 +353,7 @@ public static class ChestSync
                 if (started) _tasksStarted++;
                 Forget(c, opened: started, why: started ? "started" : $"gone (stage {stage})");
             }
-            if (up) TrackTask(kv.Key, task, marker!);
+            if (up && !AddressPending(kv.Key, task)) TrackTask(kv.Key, task, marker!);
         }
         foreach (var p in DeadTasks)
         {
@@ -281,6 +364,50 @@ public static class ChestSync
         TaskScratch.Clear();
         foreach (var c in Tracked.Values) if (c.IsTask && !KnownTasks.ContainsKey(c.Key)) TaskScratch.Add(c);
         foreach (var c in TaskScratch) Forget(c, opened: false, why: "task disabled");
+    }
+
+    /// <summary>1.9.0: the address in Global.MapCollection.MapTasks whose file is this task prefab (exact name first,
+    /// then any address containing it). Both sides have the collection.</summary>
+    internal static string FindTaskAddressInCollection(string taskName)
+    {
+        if (string.IsNullOrEmpty(taskName)) return "";
+        try
+        {
+            var tasks = Global.MapCollection?.MapTasks;
+            if (tasks == null) return "";
+            string contains = "";
+            for (int i = 0; i < tasks.Count; i++)
+            {
+                string addr = tasks[i]?.TaskAddress ?? "";
+                if (addr.Length == 0) continue;
+                string file = addr;
+                int slash = file.LastIndexOf('/');
+                if (slash >= 0) file = file.Substring(slash + 1);
+                int dot = file.LastIndexOf('.');
+                if (dot > 0) file = file.Substring(0, dot);
+                if (string.Equals(file, taskName, StringComparison.OrdinalIgnoreCase)) return addr;
+                if (contains.Length == 0 && addr.IndexOf(taskName, StringComparison.OrdinalIgnoreCase) >= 0) contains = addr;
+            }
+            return contains;
+        }
+        catch (Exception ex)
+        {
+            Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Task address of '{taskName}' in the map collection: {ex.Message}");
+            return "";
+        }
+    }
+
+    private static readonly Dictionary<IntPtr, float> AddressWaitSince = new();
+
+    /// <summary>1.9.0: a marker whose task address isn't known yet (the spawner lists the task right after the marker
+    /// goes up) waits up to 2 s, so the guest's TaskTriggerSpawn carries it.</summary>
+    private static bool AddressPending(IntPtr key, MapTask task)
+    {
+        if (AddressOf(task).Length > 0) { AddressWaitSince.Remove(key); return false; }
+        if (!AddressWaitSince.TryGetValue(key, out float since)) { AddressWaitSince[key] = Time.unscaledTime; return true; }
+        if (Time.unscaledTime - since < 2f) return true;
+        AddressWaitSince.Remove(key);
+        return false;
     }
 
     private static void TrackTask(IntPtr key, MapTask task, InteractableTriggerObject marker)
@@ -294,6 +421,8 @@ public static class ChestSync
             if (meta != null) { address = meta.TaskAddress ?? ""; difficulty = (int)meta.Difficulty; }
         }
         catch { }
+        if (address.Length == 0) address = AddressOf(task); // 1.9.0: Crusade tasks
+        TaskPoses[key] = (marker.transform.position, marker.transform.rotation);
         var c = new Chest
         {
             Id = NextId(),
@@ -533,6 +662,11 @@ public static class ChestSync
         public bool Opening;
         public bool VoicePlayed;     // our character's "opening a chest" / "mining" line, once per object
         public float DestroyAt;
+        // 1.11.0: the copy's trigger colliders, to tell "we're on it" from its shape too (the physics enter alone missed
+        // a guarded chest on the Void Fields: the guest stood on it and never counted), and when the copy was built.
+        public readonly List<Collider> Colliders = new();
+        public float BuiltAt;
+        public bool ForcedCollider, NearLogged, ShapeLogged;
     }
 
     private static readonly Dictionary<ushort, Mirror> Mirrors = new();
@@ -638,17 +772,27 @@ public static class ChestSync
             if (m.PlayersOn > 0 && m.Trigger != null)
                 m.Progress = Mathf.Min(m.Progress + gameDt * m.Multiplier, m.Trigger.InteractionTime * ShowCap);
 
-            // Are we on it? From the copy's own trigger; without a copy, from the distance.
+            // Are we on it? From the copy's own trigger (its enter/exit, or our position inside its shape); without a
+            // copy, from the distance.
             bool inside = false;
             if (local != null && !localOut && canBuild)
             {
-                var d = local.transform.position - m.Pos;
+                var lp = local.transform.position;
+                var d = lp - m.Pos;
                 d.y = 0f;
                 float dist = d.magnitude;
                 if (m.Go != null && m.Trigger != null)
                 {
                     if (m.LocalInside && dist > StaleInsideDistance) m.LocalInside = false; // OnTriggerExit missed
-                    inside = m.LocalInside;
+                    EnsureColliderUp(m);
+                    bool inShape = InTriggerShape(m, lp);
+                    if (inShape && !m.LocalInside && !m.ShapeLogged)
+                    {
+                        m.ShapeLogged = true;
+                        Plugin.StaticLog.LogInfo($"[SoulstoneCoop][chests] Client: on #{m.Id} '{m.Name}' by its trigger's shape (no physics enter seen).");
+                    }
+                    inside = m.LocalInside || inShape;
+                    if (!inside && dist <= NearLogDistance && !m.NearLogged) LogNearButOut(m, dist);
                 }
                 else inside = dist <= FallbackRadius;
             }
@@ -664,6 +808,92 @@ public static class ChestSync
                 _presenceSent++;
             }
         }
+    }
+
+    /// <summary>1.11.0: the copy's trigger colliders (inactive ones too: the collider comes up after DelayToEnable).</summary>
+    private static void CollectColliders(Mirror m)
+    {
+        m.Colliders.Clear();
+        m.BuiltAt = Time.unscaledTime;
+        try
+        {
+            var trig = m.Trigger;
+            if (trig == null) return;
+            var root = trig.ColliderHolder != null ? trig.ColliderHolder.transform : trig.transform;
+            var all = root.GetComponentsInChildren<Collider>(true);
+            for (int i = 0; i < all.Length; i++)
+            {
+                var c = all[i];
+                if (c != null && c.isTrigger) m.Colliders.Add(c);
+            }
+            if (m.Colliders.Count == 0) // no trigger flagged as such: take every collider under the holder
+                for (int i = 0; i < all.Length; i++) if (all[i] != null) m.Colliders.Add(all[i]);
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Client: colliders of #{m.Id}: {ex.Message}"); }
+    }
+
+    /// <summary>1.11.0: our player stands inside the copy's trigger (its collider up), from the shape itself. The game's
+    /// OnTriggerEnter isn't the only way in: on the 2026-12-08 test a guarded chest on the Void Fields never saw the
+    /// guest's enter (presence never sent, the host opened it alone).</summary>
+    private static bool InTriggerShape(Mirror m, Vector3 pos)
+    {
+        var trig = m.Trigger;
+        if (trig == null || m.Opening || m.Colliders.Count == 0) return false;
+        var holder = trig.ColliderHolder;
+        if (holder != null && !holder.activeInHierarchy) return false; // not usable (yet)
+        try
+        {
+            foreach (var c in m.Colliders)
+            {
+                if (c == null || !c.enabled || !c.gameObject.activeInHierarchy) continue;
+                var b = c.bounds;
+                var p = new Vector3(pos.x, b.center.y, pos.z); // height doesn't matter
+                var cp = c.ClosestPoint(p);
+                cp.y = p.y;
+                if ((cp - p).sqrMagnitude <= PlayerRadius * PlayerRadius) return true;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (_shapeErrors++ < 3) Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Client: trigger shape of #{m.Id}: {ex.Message}");
+        }
+        return false;
+    }
+
+    private static int _shapeErrors;
+
+    /// <summary>1.11.0: the copy's collider comes up from its own Setup (RunDelayToEnable); if it still isn't up well
+    /// after DelayToEnable, bring it up (the host decides whether the chest can be opened anyway).</summary>
+    private static void EnsureColliderUp(Mirror m)
+    {
+        if (m.ForcedCollider || m.Opening || m.TriggerObject == null || m.Trigger == null) return;
+        var holder = m.Trigger.ColliderHolder;
+        if (holder == null || holder.activeInHierarchy) return;
+        float delay = Mathf.Max(0f, m.TriggerObject.DelayToEnable);
+        if (Time.unscaledTime - m.BuiltAt < delay + ColliderGrace) return;
+        m.ForcedCollider = true;
+        try
+        {
+            m.TriggerObject.EnableCollider();
+            Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Client: #{m.Id} '{m.Name}': its collider was still down {Time.unscaledTime - m.BuiltAt:F0} s after the copy was built (delay {delay:F1} s); brought it up.");
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Client: bringing #{m.Id}'s collider up: {ex.Message}"); }
+    }
+
+    /// <summary>1.11.0, log only: we stand right next to a copy and don't count as on it (what was seen on the test).</summary>
+    private static void LogNearButOut(Mirror m, float dist)
+    {
+        m.NearLogged = true;
+        try
+        {
+            var holder = m.Trigger?.ColliderHolder;
+            int up = 0;
+            foreach (var c in m.Colliders) if (c != null && c.enabled && c.gameObject.activeInHierarchy) up++;
+            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][chests] Client: {dist:F1} u from #{m.Id} '{m.Name}' but not on it: " +
+                                     $"holder={(holder == null ? "none" : holder.activeInHierarchy ? "up" : "down")} colliders={up}/{m.Colliders.Count} " +
+                                     $"state={m.Trigger?.State} enterSeen={m.LocalInside} hostPlayers={m.PlayersOn}.");
+        }
+        catch { /* log only */ }
     }
 
     /// <summary>1.3.2: on the host, InteractableRewardObject.UpdateAll has the player's character say its line when
@@ -724,6 +954,7 @@ public static class ChestSync
             // What InteractableRewardObject.Setup does that we want: the trigger (collider, delay, visuals) and the icon.
             // Not the rest: no yields (the loot is the host's), no spawn sound for chests far away.
             to.Setup();
+            CollectColliders(m);
             try { m.IconId = MinimapManager.RequestIcon(reward.MinimapIconType, go.transform, m.Pos); }
             catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][chests] Client: minimap icon for #{m.Id}: {ex.Message}"); }
             _built++;
@@ -767,6 +998,7 @@ public static class ChestSync
             m.TriggerPtr = trig.Pointer;
             MirrorByTrigger[m.TriggerPtr] = m;
             to.Setup(); // what StartTaskAtPosition does to it: collider after DelayToEnable, visuals
+            CollectColliders(m);
             RequestMirrorIcon(m, go.transform);
             _built++;
             Plugin.StaticLog.LogInfo($"[SoulstoneCoop][chests] Client: task marker #{m.Id} '{m.Name}' (task '{m.TaskAddress}', difficulty {m.Difficulty}) shown at {m.Pos}.");
@@ -861,11 +1093,23 @@ public static class ChestSync
     {
         var local = GameState.LocalPlayerEntity;
         if (other == null || local == null) return;
-        var rb = other.attachedRigidbody;
-        if (rb == null) return;
-        var e = rb.GetComponent<Entity>();
-        if (e == null || e.Pointer != local.Pointer) return;
+        if (!IsOwnPlayerCollider(other, local)) return;
         m.LocalInside = enter;
+    }
+
+    /// <summary>A collider of our own player: its rigidbody's Entity (the usual case), or (1.11.0) any collider under
+    /// our player's hierarchy, for a character whose collider has no rigidbody of its own.</summary>
+    private static bool IsOwnPlayerCollider(Collider other, Entity local)
+    {
+        var rb = other.attachedRigidbody;
+        if (rb != null)
+        {
+            var e = rb.GetComponent<Entity>();
+            if (e != null) return e.Pointer == local.Pointer;
+        }
+        var up = other.GetComponentInParent<Entity>();
+        if (up != null) return up.Pointer == local.Pointer;
+        return other.transform.IsChildOf(local.transform);
     }
 
     // ---------------- finding the prefab on the guest ----------------
@@ -885,6 +1129,16 @@ public static class ChestSync
                 {
                     found = ResourcesUtil.Load<MapTask>(m.TaskAddress)?.TaskTriggerObjectPrefab?.gameObject;
                     via = "task prefab";
+                }
+                if (found == null && m.TaskAddress.Length == 0 && m.Name.StartsWith("Trigger-"))
+                {
+                    // 1.9.0: an older host (or one that couldn't tell): the task prefab is named like the marker.
+                    string addr = FindTaskAddressInCollection("MapTask-" + m.Name.Substring("Trigger-".Length));
+                    if (addr.Length > 0)
+                    {
+                        found = ResourcesUtil.Load<MapTask>(addr)?.TaskTriggerObjectPrefab?.gameObject;
+                        via = $"map collection '{addr}'";
+                    }
                 }
                 if (found == null) { found = FindLoadedTriggerAsset(m.Name); via = "loaded asset"; }
             }
@@ -1082,7 +1336,7 @@ public static class ChestPatches
 
     public static void CompleteTaskPrefix(MapTask __instance)
     {
-        try { ChestSync.CurrentTaskAddress = __instance?.TaskMetadata?.TaskAddress ?? ""; }
+        try { ChestSync.CurrentTaskAddress = ChestSync.AddressOf(__instance); }
         catch { ChestSync.CurrentTaskAddress = ""; }
     }
 

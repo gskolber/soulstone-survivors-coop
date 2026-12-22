@@ -193,17 +193,187 @@ public static class LootSync
     /// <summary>ExperienceComponent.AddExperience prefix (the single funnel of XP collection: orbs in both XpDropper
     /// modes, ExperienceProjectile). Raw amount, before the collector's XP stat: the partner applies its own.
     /// Returns false (skip the original) for XP our own DOWNED player picks up (phase 4A): it still goes to the
-    /// partner, and is held for us like the partner's shared XP (applied on revive, no echo).</summary>
-    internal static bool OnLocalAddExperience(ExperienceComponent comp, float amount)
+    /// partner, and is held for us like the partner's shared XP (applied on revive, no echo).
+    /// 1.11.0: the amount the game multiplies by our own XP multiplier is scaled so that we gain raw x the TEAM's
+    /// multiplier instead (the average of every player's: TeamXpScale), the partner's shared XP included.</summary>
+    internal static bool OnLocalAddExperience(ExperienceComponent comp, ref float amount)
     {
-        if (ApplyingSharedXp || amount <= 0f || !NetworkManager.HasPeer) return true;
+        _measuring = IntPtr.Zero;
+        if (amount <= 0f || !NetworkManager.HasPeer) return true;
         var local = GameState.LocalPlayerEntity;
         if (local == null || comp.Entity == null || comp.Entity.Pointer != local.Pointer) return true;
-        _shareOut += amount;
-        if (!Life.CoopLife.LocalDowned) return true;
-        _shareIn += amount;
-        _ownHeldWhileDown += amount;
-        return false;
+        if (!ApplyingSharedXp)
+        {
+            _shareOut += amount;
+            if (Life.CoopLife.LocalDowned)
+            {
+                _shareIn += amount;
+                _ownHeldWhileDown += amount;
+                return false;
+            }
+        }
+        float k = TeamXpScale(comp);
+        if (k > 0f && Mathf.Abs(k - 1f) > 0.0001f)
+        {
+            amount *= k;
+            _scaledCalls++;
+        }
+        _measuring = comp.Pointer;
+        _measuredAmount = amount;
+        _toAddBefore = comp._experienceToAdd;
+        return true;
+    }
+
+    // ---------------- both: 1.11.0 team XP bonus ----------------
+
+    /// <summary>[Coop] SharedXpBonus (the host's value counts).</summary>
+    internal static BepInEx.Configuration.ConfigEntry<bool> SharedXpBonus = null!;
+
+    internal static void Bind(BepInEx.Configuration.ConfigFile cfg)
+    {
+        SharedXpBonus = cfg.Bind("Coop", "SharedXpBonus", true,
+            "Team XP: every player gains the same XP from every orb anyone picks up. The XP upgrades of all the players in the " +
+            "run are shared out: each player's XP multiplier counts for 1/players, so everyone gains with the average of them. " +
+            "The host's value counts. Off = each player gains with their own XP upgrades (1.10).");
+    }
+
+    private static readonly float[] TeamMult = new float[Players.MaxSlots]; // each partner's multiplier, 0 = unknown
+    private static float _runeFactor = 1f;     // measured: what the stats don't tell (the XP-for-damage rune)
+    private static IntPtr _measuring;
+    private static float _measuredAmount, _toAddBefore;
+    private static bool? _hostShared;          // client: the host's SharedXpBonus
+    private static float _bonusTimer, _bonusSent = -1f, _bonusSentAt;
+    private static int _scaledCalls;
+    private static int _teamLogged;
+
+    private static bool SharedBonusOn =>
+        NetworkManager.Role == NetRole.Client && _hostShared.HasValue ? _hostShared.Value : SharedXpBonus == null || SharedXpBonus.Value;
+
+    /// <summary>The game's own multiplier of AddExperience (0x6CDEB0): Stats.ExperienceModifier x
+    /// MultiplicativeStats.ExperienceModifier x HiddenExperienceMultiplier (x the XP-for-damage rune, measured).</summary>
+    private static float StatsXpMultiplier(ExperienceComponent comp)
+    {
+        var sref = comp.Stats;
+        if (sref == null || !sref.HasReference) return 0f;
+        var sc = sref.Reference;
+        if (sc == null) return 0f;
+        float a = sc.Stats != null ? sc.Stats.ExperienceModifier : 1f;
+        float b = sc.MultiplicativeStats != null ? sc.MultiplicativeStats.ExperienceModifier : 1f;
+        return a * b * comp.HiddenExperienceMultiplier;
+    }
+
+    private static float MyXpMultiplier(ExperienceComponent comp) => StatsXpMultiplier(comp) * _runeFactor;
+
+    /// <summary>What our AddExperience amount is multiplied by so that we gain raw x the team's multiplier: the average
+    /// of ours and every partner's in the run (their XpBonus), divided by ours. 1 = nothing to change.</summary>
+    private static float TeamXpScale(ExperienceComponent comp)
+    {
+        if (!SharedBonusOn) return 1f;
+        float mine = MyXpMultiplier(comp);
+        if (mine <= 0.0001f || !float.IsFinite(mine)) return 1f;
+        float sum = mine;
+        int n = 1;
+        foreach (var s in Players.Others)
+        {
+            if (!Lobby.CoopSession.InRun(s)) continue;
+            float m = TeamMult[s];
+            if (m <= 0f) continue;
+            sum += m;
+            n++;
+        }
+        if (n == 1) return 1f;
+        float team = sum / n;
+        int sig = Mathf.RoundToInt(team * 1000f) * 7919 + Mathf.RoundToInt(mine * 1000f) * 31 + n;
+        if (sig != _teamLogged)
+        {
+            _teamLogged = sig;
+            var parts = string.Join(", ", Players.Others.Where(s => Lobby.CoopSession.InRun(s) && TeamMult[s] > 0f)
+                .Select(s => $"{Lobby.CoopSession.NameOf(s)} x{TeamMult[s]:F2}"));
+            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][loot] Team XP bonus: me x{mine:F2}, {parts} -> x{team:F2} for everyone (sum / {n} players).");
+        }
+        return team / mine;
+    }
+
+    /// <summary>1.11.0, the XP multiplier HUD (Ui.TeamXpHud): the multiplier everyone gains with now (the average of
+    /// ours and every partner's in the run), ours, and how many players it counts. False = no shared multiplier now
+    /// (no partner in the run, the host's SharedXpBonus off, or our multiplier not known yet).</summary>
+    internal static bool TryGetTeamXp(out float team, out float mine, out int players)
+    {
+        team = mine = 0f;
+        players = 0;
+        if (!NetworkManager.HasPeer || !SharedBonusOn) return false;
+        var local = GameState.LocalPlayerEntity;
+        var xp = local != null ? local._experience : null;
+        if (xp == null) return false;
+        mine = MyXpMultiplier(xp);
+        if (mine <= 0.0001f || !float.IsFinite(mine)) return false;
+        float sum = mine;
+        players = 1;
+        foreach (var s in Players.Others)
+        {
+            if (!Lobby.CoopSession.InRun(s)) continue;
+            float m = TeamMult[s];
+            if (m <= 0f) continue;
+            sum += m;
+            players++;
+        }
+        if (players < 2) return false;
+        team = sum / players;
+        return true;
+    }
+
+    /// <summary>AddExperience postfix: what the game really added for the amount we passed (the rune part).</summary>
+    internal static void AfterAddExperience(ExperienceComponent comp)
+    {
+        if (_measuring == IntPtr.Zero || comp == null || comp.Pointer != _measuring) return;
+        _measuring = IntPtr.Zero;
+        float added = comp._experienceToAdd - _toAddBefore;
+        float stats = StatsXpMultiplier(comp);
+        if (_measuredAmount <= 0f || added <= 0f || stats <= 0f) return;
+        float rune = Mathf.Clamp(added / _measuredAmount / stats, 0.01f, 10f);
+        if (Mathf.Abs(rune - _runeFactor) > 0.001f)
+        {
+            Plugin.StaticLog.LogInfo($"[SoulstoneCoop][loot] Our XP multiplier: stats x{stats:F3}, other factors x{rune:F3} (was x{_runeFactor:F3}).");
+            _runeFactor = rune;
+        }
+    }
+
+    /// <summary>Our multiplier to the others, on change (2 Hz check) and every 5 s in a run.</summary>
+    private static void BonusTick(float dt)
+    {
+        _bonusTimer += dt;
+        if (_bonusTimer < 0.5f) return;
+        _bonusTimer = 0f;
+        if (!NetworkManager.HasPeer || !Lobby.CoopSession.LocalInRun) { _bonusSent = -1f; return; }
+        var local = GameState.LocalPlayerEntity;
+        var xp = local != null ? local._experience : null;
+        if (xp == null) return;
+        float mine = MyXpMultiplier(xp);
+        if (mine <= 0f || !float.IsFinite(mine)) return;
+        if (Mathf.Abs(mine - _bonusSent) < 0.002f && Time.unscaledTime - _bonusSentAt < 5f) return;
+        _bonusSent = mine;
+        _bonusSentAt = Time.unscaledTime;
+        var w = new NetDataWriter();
+        w.Put((byte)PacketType.XpBonus);
+        w.Put(mine);
+        w.Put((byte)(SharedXpBonus == null || SharedXpBonus.Value ? 1 : 0));
+        NetworkManager.Send(w, DeliveryMethod.ReliableOrdered);
+    }
+
+    /// <summary>Layout: type u8 | multiplier f32 | flags u8 (1 = the sender's SharedXpBonus on).</summary>
+    public static void OnXpBonus(NetDataReader r)
+    {
+        float m = r.GetFloat();
+        byte flags = r.GetByte();
+        byte from = PacketRouter.From;
+        if (from >= Players.MaxSlots || !float.IsFinite(m) || m < 0f || m > 1000f) return;
+        TeamMult[from] = m;
+        if (from == Players.HostSlot && NetworkManager.Role == NetRole.Client)
+        {
+            bool on = (flags & 1) != 0;
+            if (_hostShared != on) Plugin.StaticLog.LogInfo($"[SoulstoneCoop][loot] The host's shared XP bonus is {(on ? "on" : "off")}.");
+            _hostShared = on;
+        }
     }
 
     private static double _ownHeldWhileDown;
@@ -335,6 +505,7 @@ public static class LootSync
 
         FlushShare(unscaledDeltaTime);
         ApplyShareIn();
+        BonusTick(unscaledDeltaTime); // 1.11.0: team XP bonus
 
         _telemetryTimer += unscaledDeltaTime;
         if (_telemetryTimer < TelemetryInterval) return;
@@ -452,7 +623,7 @@ public static class LootSync
     }
 
     private static string ShareStats() =>
-        $"xpShareSent={_shareSentSum:F0}/{_sharePackets}p xpShareRecv={_shareRecvSum:F0}/{_shareRecvPackets}p xpShareApplied={_shareAppliedSum:F0} xpShareHeld={_shareIn:F0} xpShareDiscarded={_shareDiscardedSum:F0} ownXpHeldWhileDown={_ownHeldWhileDown:F0}";
+        $"xpShareSent={_shareSentSum:F0}/{_sharePackets}p xpShareRecv={_shareRecvSum:F0}/{_shareRecvPackets}p xpShareApplied={_shareAppliedSum:F0} xpShareHeld={_shareIn:F0} xpShareDiscarded={_shareDiscardedSum:F0} ownXpHeldWhileDown={_ownHeldWhileDown:F0} teamBonusScaled={_scaledCalls}";
 
     private static string LocalProgress()
     {
@@ -553,9 +724,16 @@ public static class LootSyncBossPortalPatch
 public static class LootSyncAddExperiencePatch
 {
     [HarmonyPrefix]
-    public static bool Prefix(ExperienceComponent __instance, float experienceAmount)
+    public static bool Prefix(ExperienceComponent __instance, ref float experienceAmount)
     {
-        try { return LootSync.OnLocalAddExperience(__instance, experienceAmount); }
+        try { return LootSync.OnLocalAddExperience(__instance, ref experienceAmount); }
         catch (Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop] LootSyncAddExperiencePatch: {ex.Message}"); return true; }
+    }
+
+    [HarmonyPostfix]
+    public static void Postfix(ExperienceComponent __instance)
+    {
+        try { LootSync.AfterAddExperience(__instance); } // 1.11.0: measures our XP multiplier
+        catch (Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop] LootSyncAddExperiencePatch.Postfix: {ex.Message}"); }
     }
 }

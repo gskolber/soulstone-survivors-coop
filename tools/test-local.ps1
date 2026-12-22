@@ -22,15 +22,33 @@
     powershell -ExecutionPolicy Bypass -File tools\test-local.ps1
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File tools\test-local.ps1 -NoBuild -Players 3
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File tools\test-local.ps1 -Players 3 -AutoTest
+    Scripted upgrade-pause / update-loop-guard session; then: python tools\autotest-report.py dist\test-local\<date-time>
 #>
 [CmdletBinding()]
 param(
     [string]$GameDir = 'C:\Program Files (x86)\Steam\steamapps\common\Soulstone Survivors',
     [switch]$NoBuild,
-    [ValidateRange(2, 4)][int]$Players = 2,
+    [ValidateRange(1, 4)][int]$Players = 2, # 1: one window, no co-op (solo checks with -AutoTest)
     [int]$Width = 960,
     [int]$Height = 540,
-    [int]$SecondsBetweenWindows = 15
+    [int]$SecondsBetweenWindows = 15,
+    # 1.10.0: scripted session (AutoTest/CoopAutoTest.cs): the windows start a run, level up, pick and check the
+    # upgrade pause and the update-loop guard by themselves, then close. Read it with tools\autotest-report.py.
+    [switch]$AutoTest,
+    [string]$AutoTestMap = 'SurvivorsDesert',
+    # With -AutoTest: don't install the update-loop guard (to see the failure it prevents).
+    [switch]$NoLoopGuard,
+    # With -AutoTest: issue #8's script instead (A plays the Legionnaire and rescues centurions, B the Demon Hunter and
+    # captures demons, every window counts its casts).
+    [switch]$Heroes,
+    # With -AutoTest: the minimap around upgrade choices, then the enemy count over 90 s.
+    [switch]$Misc,
+    # With -AutoTest: the host spawns minerals, healing crystals and a chest; every window lists what it got.
+    [switch]$Objects,
+    # With -Misc: [Coop] EnemyScalePerPlayer for this session only (the .cfg is not touched). Empty = the .cfg's value.
+    [string]$EnemyScale = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -124,8 +142,14 @@ $procs = @()
 try {
     for ($i = 0; $i -lt $Players; $i++) {
         $name = $names[$i]
-        $role = if ($i -eq 0) { '--coop-host' } else { '--coop-connect 127.0.0.1' }
+        $role = if ($Players -eq 1) { '' } elseif ($i -eq 0) { '--coop-host' } else { '--coop-connect 127.0.0.1' }
         $argLine = "-screen-fullscreen 0 -screen-width $Width -screen-height $Height $role --coop-name $name --coop-test-keys"
+        if ($AutoTest) { $argLine += " --coop-autotest --coop-autotest-players $Players --coop-autotest-map $AutoTestMap" }
+        if ($AutoTest -and $NoLoopGuard) { $argLine += " --coop-no-loopguard" }
+        if ($AutoTest -and $Heroes) { $argLine += " --coop-autotest-heroes" }
+        if ($AutoTest -and $Misc) { $argLine += " --coop-autotest-misc" }
+        if ($AutoTest -and $Objects) { $argLine += " --coop-autotest-objects" }
+        if ($AutoTest -and $EnemyScale) { $argLine += " --coop-autotest-enemyscale $EnemyScale" }
         Step "Window $name ($role)"
         $procs += Start-Process -FilePath $Exe -ArgumentList $argLine -WorkingDirectory $GameDir -PassThru
         if ($i -lt $Players - 1) {

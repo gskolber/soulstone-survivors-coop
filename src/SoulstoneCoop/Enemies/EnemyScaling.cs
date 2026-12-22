@@ -28,6 +28,9 @@ public static class EnemyScaling
     }
 
     private static readonly Dictionary<IntPtr, Applied> Seen = new();
+
+    /// <summary>Test only (AutoTest --coop-autotest-enemyscale): used instead of [Coop] EnemyScalePerPlayer, never saved.</summary>
+    internal static float? TestOverride;
     private static float _timer;
     private static float _lastMult = 1f;
     private static int _lastPlayers = 1;
@@ -52,7 +55,7 @@ public static class EnemyScaling
 
     private static void Apply()
     {
-        float k = Math.Clamp(Plugin.EnemyScalePerPlayer?.Value ?? 0f, 0f, 2f);
+        float k = Math.Clamp(TestOverride ?? Plugin.EnemyScalePerPlayer?.Value ?? 0f, 0f, 2f);
         if (!GameManagerUtil.HasGameManager || !Lobby.CoopSession.LocalInRun) return;
         int players = 1;
         foreach (var r in Lobby.CoopSession.Remotes) if (r.InRun) players++;
