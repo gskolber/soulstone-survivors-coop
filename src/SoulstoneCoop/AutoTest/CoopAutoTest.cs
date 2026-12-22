@@ -38,23 +38,35 @@ internal static class CoopAutoTest
     /// --coop-autotest-enemyscale k: [Coop] EnemyScalePerPlayer for this session only).</summary>
     internal static bool Misc;
     /// <summary>--coop-autotest-objects: the host spawns a mineral and a healing crystal (the game's own spawners) and a
-    /// chest; every window lists the new objects near the host, with their type, team and whether the mod syncs them.</summary>
+    /// chest; every window lists the new objects near the host, with their type, team and whether the mod syncs them.
+    /// Issue #11: each guest breaks the ores and checks its own InventoryData.Items grew (the weapon materials the end
+    /// screen saves), then breaks the healing crystals with its health lowered and checks it was healed.</summary>
     internal static bool Objects;
 
     internal static void ParseArgs(string[] args)
     {
+        bool noLoopGuard = false;
+        float? enemyScale = null;
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--coop-autotest") Active = true;
             else if (args[i] == "--coop-autotest-players" && i + 1 < args.Length && int.TryParse(args[i + 1], out var n)) ExpectedPlayers = Mathf.Clamp(n, 1, 4);
             else if (args[i] == "--coop-autotest-map" && i + 1 < args.Length) Map = args[i + 1];
-            else if (args[i] == "--coop-no-loopguard") NoLoopGuard = true;
+            else if (args[i] == "--coop-no-loopguard") noLoopGuard = true;
             else if (args[i] == "--coop-autotest-heroes") Heroes = true;
             else if (args[i] == "--coop-autotest-misc") Misc = true;
             else if (args[i] == "--coop-autotest-objects") Objects = true;
-            else if (args[i] == "--coop-autotest-enemyscale" && i + 1 < args.Length && float.TryParse(args[i + 1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var k)) Enemies.EnemyScaling.TestOverride = k;
+            else if (args[i] == "--coop-autotest-enemyscale" && i + 1 < args.Length && float.TryParse(args[i + 1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var k)) enemyScale = k;
         }
-        if (Active) Plugin.StaticLog.LogInfo($"[autotest] Active: players={ExpectedPlayers} map={Map} loopGuard={(NoLoopGuard ? "OFF" : "on")} script={(Heroes ? "heroes (issue #8)" : "upgrade pause (issue #13)")}.");
+        // Test-only switches that change the game for everyone in the session: only with the scripted session itself.
+        if (Active)
+        {
+            NoLoopGuard = noLoopGuard;
+            if (enemyScale.HasValue) Enemies.EnemyScaling.TestOverride = enemyScale;
+        }
+        else if (noLoopGuard || enemyScale.HasValue)
+            Plugin.StaticLog.LogWarning("[autotest] --coop-no-loopguard / --coop-autotest-enemyscale ignored: they only work with --coop-autotest.");
+        if (Active) Plugin.StaticLog.LogInfo($"[autotest] Active: players={ExpectedPlayers} map={Map} loopGuard={(NoLoopGuard ? "OFF" : "on")} script={(Heroes ? "heroes (issue #8)" : Objects ? "map objects / materials (issue #11)" : Misc ? "minimap / enemy count" : "upgrade pause (issue #13)")}.");
     }
 
     private static string Wall => DateTime.Now.ToString("HH:mm:ss.fff");
@@ -368,25 +380,130 @@ internal static class CoopAutoTest
         }
         if (Step(406, 5.2f)) ListNewEntities("1 s");
         if (Step(402, 8f)) ListNewEntities("8 s");
-        // The guest hits every mineral / healing crystal it has (as its skills would: the game's own damage call, its
-        // player as the attacker); the host must lose them.
-        if (Step(405, 10f) && Me != 0)
+        // Issue #11: the guest hits every ore it has (as its skills would: the game's own damage call, its player as the
+        // attacker); the host must lose them and its loot must land in the guest's own InventoryData.Items.
+        if (Step(405, 10f) && Me != 0) BreakOres();
+        if (Step(407, 17f))
         {
-            int hit = 0;
-            foreach (var e in UnityEngine.Object.FindObjectsOfType<Entity>())
-            {
-                if (e == null || EntitiesBefore.Contains(e.Pointer) || !e.gameObject.activeInHierarchy) continue;
-                string l = e.gameObject.name.ToLowerInvariant();
-                if (!l.Contains("ore") && !l.Contains("crystal")) continue;
-
-                try { UnitUtil.ChangeEntityHealth(GameState.LocalPlayerEntity, e, -100000f, true, out _, out _, out _); hit++; }
-                catch (Exception ex) { Log($"X hit {e.gameObject.name}: {ex.Message}"); }
-            }
-            Log($"X guest hit {hit} mineral(s) / crystal(s).");
+            if (Me != 0) CheckMaterials();
+            else Log($"X host items: [{DescribeItems(Loot.LootSync.LocalItems())}].");
         }
-        if (Step(403, 16f)) ListNewEntities("16 s");
-        if (Step(404, 20f)) Finish();
+        // The healing crystal: health lowered, its own regeneration measured for 3 s, then broken next to it.
+        if (Step(408, 18f) && Me != 0) LowerHealth();
+        if (Step(409, 21f) && Me != 0) BreakCrystals();
+        if (Step(410, 28f) && Me != 0) CheckHealed();
+        if (Step(403, 29f)) ListNewEntities("29 s");
+        if (Step(404, 32f)) Finish();
     }
+
+    // ---------------- issue #11: ores and healing crystals on a guest ----------------
+
+    private static Dictionary<int, float> _itemsBefore = new();
+    private static readonly HashSet<int> OreIds = new();
+    private static int _oresHit, _itemDropsBefore;
+
+    private static List<Entity> NewObjects(Func<string, bool> nameMatches)
+    {
+        var r = new List<Entity>();
+        foreach (var e in UnityEngine.Object.FindObjectsOfType<Entity>())
+        {
+            if (e == null || EntitiesBefore.Contains(e.Pointer) || !e.gameObject.activeInHierarchy) continue;
+            string name = e.gameObject.name;
+            if (name.StartsWith("SoulstoneCoop_", StringComparison.Ordinal)) continue;
+            var h = e._health;
+            if (h != null && h.HasBeenKilled) continue;
+            if (nameMatches(name.ToLowerInvariant())) r.Add(e);
+        }
+        return r;
+    }
+
+    private static bool Hit(Entity e)
+    {
+        try { UnitUtil.ChangeEntityHealth(GameState.LocalPlayerEntity, e, -100000f, true, out _, out _, out _); return true; }
+        catch (Exception ex) { Log($"X hit {e.gameObject.name}: {ex.Message}"); return false; }
+    }
+
+    private static void BreakOres()
+    {
+        _itemsBefore = Loot.LootSync.LocalItems();
+        _itemDropsBefore = Loot.LootSync.RunItemDrops;
+        OreIds.Clear();
+        _oresHit = 0;
+        var names = new List<string>();
+        foreach (var e in NewObjects(l => l.Contains("-ore")))
+        {
+            // Minerals/{ItemId}-Ore: the ItemId it drops.
+            string name = Enemies.EnemyPrefabKeys.StripClone(e.gameObject.name);
+            int cut = name.IndexOf("-Ore", StringComparison.OrdinalIgnoreCase);
+            if (cut > 0 && Enum.TryParse<ItemId>(name.Substring(0, cut), true, out var id)) OreIds.Add((int)id);
+            if (Hit(e)) { _oresHit++; names.Add(name); }
+        }
+        Log($"X guest hit {_oresHit} ore(s) [{string.Join(", ", names)}]; items before: [{DescribeItems(_itemsBefore)}].");
+    }
+
+    private static void CheckMaterials()
+    {
+        var after = Loot.LootSync.LocalItems();
+        float Sum(Dictionary<int, float> d, bool onlyOres) => d.Where(kv => !onlyOres || OreIds.Contains(kv.Key)).Sum(kv => kv.Value);
+        bool byOre = OreIds.Count > 0;
+        float before = Sum(_itemsBefore, byOre), now = Sum(after, byOre);
+        string detail = $"{(byOre ? "ore materials [" + string.Join(", ", OreIds.Select(i => ((ItemId)i).ToString())) + "]" : "all items")} {before:0.##} -> {now:0.##}; " +
+                        $"ores hit={_oresHit}, item drops replayed={Loot.LootSync.RunItemDrops - _itemDropsBefore}; items now [{DescribeItems(after)}]; loot: {Loot.LootSync.RunItemSummary()}";
+        Check(_oresHit > 0 && now > before, "X11 guest's InventoryData.Items grew after breaking an ore (issue #11)", detail);
+    }
+
+    private static float _hpMarked, _hpMarkedAt, _regenRate, _hpBeforeCrystal, _crystalAt;
+    private static int _crystalsHit;
+
+    private static HealthComponent? LocalHealth() => GameState.LocalPlayerEntity != null ? GameState.LocalPlayerEntity._health : null;
+
+    private static void LowerHealth()
+    {
+        var h = LocalHealth();
+        var st = GameState.LocalPlayerEntity?._stats;
+        if (h == null || st == null) { Log("X heal: no local health."); return; }
+        float max = st.GetMaxHealth();
+        h.CurrentHealth = Mathf.Max(1f, max * 0.4f);
+        _hpMarked = h.CurrentHealth;
+        _hpMarkedAt = Time.unscaledTime;
+        Log($"X heal: health set to {h.CurrentHealth:0} / {max:0}; measuring our own regeneration for 3 s.");
+    }
+
+    private static void BreakCrystals()
+    {
+        var h = LocalHealth();
+        var local = GameState.LocalPlayerEntity;
+        if (h == null || local == null) return;
+        _regenRate = (h.CurrentHealth - _hpMarked) / Mathf.Max(0.1f, Time.unscaledTime - _hpMarkedAt);
+        _crystalsHit = 0;
+        var crystals = NewObjects(l => l.Contains("crystal") || l.Contains("heal"));
+        if (crystals.Count > 0)
+        {
+            // Next to it, in case its heal is something to pick up.
+            try { local._character?.Teleport(crystals[0].transform.position + new Vector3(1.5f, 0f, 0f)); }
+            catch (Exception ex) { Log($"X heal: teleport next to the crystal: {ex.Message}"); }
+        }
+        _hpBeforeCrystal = h.CurrentHealth;
+        _crystalAt = Time.unscaledTime;
+        foreach (var e in crystals) if (Hit(e)) _crystalsHit++;
+        Log($"X guest hit {_crystalsHit} healing crystal(s); health {h.CurrentHealth:0}, own regeneration {_regenRate:0.##}/s.");
+    }
+
+    private static void CheckHealed()
+    {
+        var h = LocalHealth();
+        var st = GameState.LocalPlayerEntity?._stats;
+        if (h == null || st == null) { Check(false, "X11 healing crystal heals the guest", "no local health"); return; }
+        float max = st.GetMaxHealth();
+        float window = Time.unscaledTime - _crystalAt;
+        float gained = h.CurrentHealth - _hpBeforeCrystal;
+        float regen = Mathf.Max(0f, _regenRate) * window;
+        Check(_crystalsHit > 0 && gained > regen + Mathf.Max(1f, 0.02f * max), "X11 healing crystal heals the guest",
+            $"crystals hit={_crystalsHit}; health {_hpBeforeCrystal:0} -> {h.CurrentHealth:0} / {max:0} in {window:0.0} s (own regeneration alone: ~{regen:0})");
+    }
+
+    private static string DescribeItems(Dictionary<int, float> items) =>
+        items.Count == 0 ? "none" : string.Join(", ", items.OrderBy(kv => kv.Key).Select(kv => $"{(ItemId)kv.Key} x{kv.Value:0.##}"));
 
     private static void ListNewEntities(string when)
     {

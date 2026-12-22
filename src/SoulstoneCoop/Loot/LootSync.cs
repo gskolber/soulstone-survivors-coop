@@ -16,6 +16,8 @@ namespace SoulstoneCoop.Loot;
 /// their own" is the game's native N-player behaviour. See docs/fase4b-investigacao.md.
 /// XP is the exception (team XP): each drop's orbs exist in ONE world - the nearest living player's - and every
 /// AddExperience of the local player is shared with the partner (XpShare = 17). See docs/fase4b-notas.md.
+/// Items (weapon materials, issue #11) are replayed in a call of their own, with our own award when the game's call
+/// can't be used for a drop. See docs/materiais-notas.md.
 /// </summary>
 public static class LootSync
 {
@@ -48,6 +50,10 @@ public static class LootSync
     private static readonly List<LootMsg> Pending = new();
     private static bool _itemListBroken;
 
+    // Issue #11, client: this run's item drops (logged and reset at the game's InventoryComponent.SaveToProfile).
+    private static int _runItemDrops, _runBuiltItems, _runNativeDrops, _runNativeMissed, _runFallbackDrops, _runUnknownItems, _runAwardErrors;
+    private static readonly Dictionary<int, float> RunAwarded = new();
+    private static int _nativeMissedLogged;
     // Telemetry window
     private static float _telemetryTimer;
     private static int _sent, _sentBytes, _sentItems, _sentPowerUps, _skippedPersonal, _captureErrors;
@@ -360,14 +366,18 @@ public static class LootSync
         NetworkManager.Send(w, DeliveryMethod.ReliableOrdered);
     }
 
+    /// <summary>A partner's XP multiplier above this is taken as this (a bad or hostile packet would otherwise
+    /// multiply everyone's XP through the team average).</summary>
+    private const float MaxPartnerXpMultiplier = 10f;
+
     /// <summary>Layout: type u8 | multiplier f32 | flags u8 (1 = the sender's SharedXpBonus on).</summary>
     public static void OnXpBonus(NetDataReader r)
     {
         float m = r.GetFloat();
         byte flags = r.GetByte();
         byte from = PacketRouter.From;
-        if (from >= Players.MaxSlots || !float.IsFinite(m) || m < 0f || m > 1000f) return;
-        TeamMult[from] = m;
+        if (from >= Players.MaxSlots || !float.IsFinite(m) || m < 0f) return;
+        TeamMult[from] = Math.Min(m, MaxPartnerXpMultiplier);
         if (from == Players.HostSlot && NetworkManager.Role == NetRole.Client)
         {
             bool on = (flags & 1) != 0;
@@ -468,7 +478,7 @@ public static class LootSync
 
         _recv++;
         _recvXp += Math.Max(0, m.Xp);
-        // Replay right away when possible: the puppet (items fallback) is still alive, its Died comes next.
+        // Replay right away when possible (the puppet's Died comes next).
         if (Ready()) Replay(m);
         else Pending.Add(m);
     }
@@ -531,8 +541,6 @@ public static class LootSync
                 };
             }
 
-            var items = m.Items.Count > 0 ? BuildItems(m) : null;
-
             Il2CppList.List<PowerUpRequest>? pus = null;
             if (m.PowerUps.Count > 0)
             {
@@ -541,8 +549,13 @@ public static class LootSync
                     pus.Add(new PowerUpRequest(p.Level, (PowerUpSpecialSource)p.Source, p.Lock, p.Banish));
             }
 
-            ReplayingNetworkLoot = true;
-            LootUtil.ProcessLoot(m.Xp, m.Prestige, cur!, items!, pus!, m.Pos, m.Instant, m.Interval);
+            // Issue #11: the items go through a call of their own (below), so a failure on either side can't take
+            // the other with it.
+            if (m.Xp > 0 || m.Prestige > 0f || cur != null || pus != null)
+            {
+                ReplayingNetworkLoot = true;
+                LootUtil.ProcessLoot(m.Xp, m.Prestige, cur!, null!, pus!, m.Pos, m.Instant, m.Interval);
+            }
             _replayed++;
         }
         catch (Exception ex)
@@ -553,45 +566,251 @@ public static class LootSync
         {
             ReplayingNetworkLoot = false;
         }
+
+        if (m.Items.Count > 0) ReplayItems(m);
+    }
+
+    // ---------------- client: items (issue #11, weapon materials) ----------------
+
+    /// <summary>The host's item rolls of one drop, for our own player. Normally the game's own ProcessLoot with the
+    /// host's list (it rolls and hands the items to every Players-team entity here: ours, with our own runes/stats).
+    /// When that list can't be built (ItemDropRuntimeData is a non-blittable struct in the interop) or the game's call
+    /// didn't reach our player, we roll and award them ourselves (AwardItemsLocally) INSTEAD - never both for a drop.</summary>
+    private static void ReplayItems(LootMsg m)
+    {
+        _runItemDrops++;
+        var items = BuildItems(m);
+        if (items == null)
+        {
+            AwardItemsLocally(m, _itemListBroken ? "list broken" : "no list");
+            return;
+        }
+
+        bool reached;
+        Il2CppList.List<Entity>? q = null;
+        try
+        {
+            // The game clears this scratch list and fills it with the Players team once an item passes its roll. A
+            // lone null put in first tells afterwards whether that happened, and the list then says who got the items.
+            q = LootUtil._queryList;
+            if (q != null) { q.Clear(); q.Add(null!); }
+            ReplayingNetworkLoot = true;
+            LootUtil.ProcessLoot(0, 0f, null!, items, null!, m.Pos, m.Instant, m.Interval);
+            _runNativeDrops++;
+            reached = NativeReachedLocalPlayer(q, out string seen);
+            if (!reached && _nativeMissedLogged++ < 3)
+                Plugin.StaticLog.LogWarning($"[SoulstoneCoop][loot] The game's ProcessLoot handed this drop's items to [{seen}], not to our player: awarding them ourselves.");
+        }
+        catch (Exception ex)
+        {
+            // Possibly part-way through the items: nothing more for this drop (no double award), the next ones go
+            // through our own award.
+            _itemListBroken = true;
+            _runAwardErrors++;
+            Plugin.StaticLog.LogError($"[SoulstoneCoop][loot] ProcessLoot with the host's item list (netId {m.NetId}) failed; our own award from now on: {ex}");
+            return;
+        }
+        finally
+        {
+            ReplayingNetworkLoot = false;
+            try { if (q != null && q.Count == 1 && q[0] == null) q.Clear(); } catch { /* scratch list, cleared by its next user anyway */ }
+        }
+        if (!reached)
+        {
+            _runNativeMissed++;
+            AwardItemsLocally(m, "game's call missed our player");
+        }
+    }
+
+    /// <summary>After an items-only ProcessLoot: false = an item passed its roll but our player wasn't among the
+    /// entities the game handed it to (nothing of it reached us).</summary>
+    private static bool NativeReachedLocalPlayer(Il2CppList.List<Entity>? q, out string seen)
+    {
+        seen = "nobody";
+        if (q == null || (q.Count == 1 && q[0] == null)) return true; // no item passed its roll: nothing for anyone
+        var local = GameState.LocalPlayerEntity;
+        var names = new List<string>();
+        for (int i = 0; i < q.Count; i++)
+        {
+            var e = q[i];
+            if (e == null) continue;
+            if (local != null && e.Pointer == local.Pointer) return true;
+            names.Add(e.gameObject.name);
+        }
+        if (names.Count > 0) seen = string.Join(", ", names);
+        return false;
     }
 
     /// <summary>Items by ItemId (same build, same ItemCollectionSO). ItemDropRuntimeData is a non-blittable struct
-    /// in the interop; if building the list fails once, fall back to the dying puppet's own LootComponent list.</summary>
+    /// in the interop: the list is read back (what the game will read) before use; if building or reading it back
+    /// fails once, every later drop goes through our own award. Null = no usable list for this drop.</summary>
     private static Il2CppList.List<ItemDropRuntimeData>? BuildItems(LootMsg m)
     {
-        if (!_itemListBroken)
+        if (_itemListBroken) { _itemFallbacks++; return null; }
+        try
+        {
+            var collection = Global.ItemCollection;
+            var list = new Il2CppList.List<ItemDropRuntimeData>();
+            var expected = new List<ItemMsg>();
+            foreach (var it in m.Items)
+            {
+                var def = collection != null ? collection.GetItemDefinitionById((ItemId)it.Id) : null;
+                if (def == null) continue;
+                var d = new ItemDropRuntimeData
+                {
+                    ItemDefinition = def,
+                    Chance = it.Chance,
+                    QuantityMin = it.Min,
+                    QuantityMax = it.Max,
+                };
+                list.Add(d);
+                expected.Add(it);
+            }
+            if (list.Count != expected.Count) throw new InvalidOperationException($"list has {list.Count} entries, {expected.Count} added");
+            for (int i = 0; i < expected.Count; i++)
+            {
+                var back = list[i];
+                var def = back.ItemDefinition;
+                var want = expected[i];
+                if (def == null || (int)def.ItemId != want.Id || back.QuantityMin != want.Min || back.QuantityMax != want.Max
+                    || Mathf.Abs(back.Chance - want.Chance) > 1e-6f)
+                    throw new InvalidOperationException($"entry {i} reads back as ({(def != null ? def.ItemId.ToString() : "null")}, {back.Chance}, {back.QuantityMin}-{back.QuantityMax}), " +
+                                                        $"written ({(ItemId)want.Id}, {want.Chance}, {want.Min}-{want.Max})");
+            }
+            if (list.Count == 0) { _itemFallbacks++; return null; } // unknown ids: our award skips them too
+            _builtItems += list.Count;
+            _runBuiltItems += list.Count;
+            return list;
+        }
+        catch (Exception ex)
+        {
+            _itemListBroken = true;
+            _itemFallbacks++;
+            Plugin.StaticLog.LogError($"[SoulstoneCoop][loot] Building List<ItemDropRuntimeData> failed; awarding items ourselves from now on: {ex}");
+            return null;
+        }
+    }
+
+    /// <summary>LootUtil.ProcessLoot's item part (0x6FA180) for our own player only: each item rolled as the game
+    /// does (Chance against RandomUtils.Range(0, 1), quantity RandomUtils.Range(min, max) with max exclusive), times
+    /// the affix mineral bonus and our own (1 + Runes.ExtraMaterialsPercentage) x (1 + Mineral/LootModifier), then
+    /// handed over the game's own way: one ItemProjectile per unit (non-instant drops, collected by
+    /// ItemProjectile.DoOnReachedTarget) or LootUtil.AddItemToEntity. Never writes the profile: the game's
+    /// InventoryComponent.SaveToProfile does that at the end of the run.</summary>
+    private static void AwardItemsLocally(LootMsg m, string why)
+    {
+        _runFallbackDrops++;
+        var local = GameState.LocalPlayerEntity;
+        if (local == null) { _runAwardErrors++; return; }
+        var collection = Global.ItemCollection;
+        foreach (var it in m.Items)
         {
             try
             {
-                var collection = Global.ItemCollection;
-                var list = new Il2CppList.List<ItemDropRuntimeData>();
-                foreach (var it in m.Items)
+                var def = collection != null ? collection.GetItemDefinitionById((ItemId)it.Id) : null;
+                if (def == null) { _runUnknownItems++; continue; }
+                if (it.Chance < RandomUtils.Range(0f, 1f)) continue;
+                int qty = Math.Min(RandomUtils.Range(it.Min, it.Max), 500);
+                if (qty <= 0) continue;
+                float per = MaterialMultiplier(local, def);
+                var id = def.ItemId;
+                if (m.Instant) LootUtil.AddItemToEntity(local, id, qty * per);
+                else
                 {
-                    var def = collection != null ? collection.GetItemDefinitionById((ItemId)it.Id) : null;
-                    if (def == null) continue;
-                    var d = new ItemDropRuntimeData
+                    int fired = 0;
+                    try
                     {
-                        ItemDefinition = def,
-                        Chance = it.Chance,
-                        QuantityMin = it.Min,
-                        QuantityMax = it.Max,
-                    };
-                    list.Add(d);
+                        for (; fired < qty; fired++) ItemProjectile.FireProjectile(m.Pos, local, id, per);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (_runAwardErrors++ < 3) Plugin.StaticLog.LogWarning($"[SoulstoneCoop][loot] ItemProjectile for {id}: {ex.Message}; adding the rest directly.");
+                        LootUtil.AddItemToEntity(local, id, (qty - fired) * per);
+                    }
                 }
-                _builtItems += list.Count;
-                return list;
+                RunAwarded.TryGetValue(it.Id, out float sum);
+                RunAwarded[it.Id] = sum + qty * per;
             }
             catch (Exception ex)
             {
-                _itemListBroken = true;
-                Plugin.StaticLog.LogError($"[SoulstoneCoop][loot] Building List<ItemDropRuntimeData> failed, using the puppet's list from now on: {ex}");
+                if (_runAwardErrors++ < 3) Plugin.StaticLog.LogError($"[SoulstoneCoop][loot] Awarding item {(ItemId)it.Id} ({why}): {ex}");
             }
         }
+    }
 
-        _itemFallbacks++;
-        var puppet = Enemies.ClientPuppets.TryGetPuppetEntity(m.NetId);
-        var loot = puppet != null ? puppet._loot : null;
-        return loot != null ? loot.PossibleItems : null;
+    /// <summary>What ProcessLoot multiplies an item by for one player: affix bonus (minerals, by rarity: BonusData +
+    /// HiddenBonusData) x (1 + Runes.ExtraMaterialsPercentage) x (1 + Stats.MineralModifier, or LootModifier for
+    /// other item types).</summary>
+    private static float MaterialMultiplier(Entity player, ItemDefinition def)
+    {
+        bool mineral = def.ItemType == ItemType.Mineral;
+        float affix = 1f;
+        if (mineral)
+        {
+            var a = GameManagerUtil.AffixGameplayData;
+            float? b = RarityBonus(a != null ? a.BonusData : null, def.Rarity);
+            if (b.HasValue) affix = 1f + b.Value + (RarityBonus(a != null ? a.HiddenBonusData : null, def.Rarity) ?? 0f);
+        }
+        float mult = 1f;
+        var runes = player.Runes;
+        if (runes.HasReference && runes.Reference != null) mult = runes.Reference.ExtraMaterialsPercentage + 1f;
+        var stats = player.Stats;
+        if (stats.HasReference && stats.Reference != null && stats.Reference.Stats != null)
+            mult *= (mineral ? stats.Reference.Stats.MineralModifier : stats.Reference.Stats.LootModifier) + 1f;
+        float r = mult * affix;
+        return float.IsFinite(r) && r > 0f ? r : 1f;
+    }
+
+    /// <summary>Null = a rarity without a mineral bonus (the game multiplies by 1 then).</summary>
+    private static float? RarityBonus(AffixBonusData? b, Rarity rarity) => rarity switch
+    {
+        Rarity.Common => b?.BonusCommonMinerals ?? 0f,
+        Rarity.Uncommon => b?.BonusUncommonMinerals ?? 0f,
+        Rarity.Rare => b?.BonusRareMinerals ?? 0f,
+        Rarity.Epic => b?.BonusEpicMinerals ?? 0f,
+        Rarity.Legendary => b?.BonusLegendaryMinerals ?? 0f,
+        _ => null,
+    };
+
+    /// <summary>The local player's InventoryData.Items by ItemId (what SaveToProfile will save). Empty = none / no player.</summary>
+    internal static Dictionary<int, float> LocalItems()
+    {
+        var r = new Dictionary<int, float>();
+        var local = GameState.LocalPlayerEntity;
+        var inv = local != null && local._inventory != null ? local._inventory.InventoryData : null;
+        var items = inv != null ? inv.Items : null;
+        for (int i = 0; items != null && i < items.Count; i++)
+        {
+            var it = items[i];
+            if (it == null) continue;
+            r.TryGetValue((int)it.ItemId, out float q);
+            r[(int)it.ItemId] = q + it.Quantity;
+        }
+        return r;
+    }
+
+    private static string DescribeItems(Dictionary<int, float> items) =>
+        items.Count == 0 ? "none" : string.Join(", ", items.OrderBy(kv => kv.Key).Select(kv => $"{(ItemId)kv.Key} x{kv.Value:0.##}"));
+
+    /// <summary>This run's item drops on this client, for the log and the autotest.</summary>
+    internal static string RunItemSummary() =>
+        $"itemDrops={_runItemDrops} builtItems={_runBuiltItems} gameCalls={_runNativeDrops} gameMissedUs={_runNativeMissed} " +
+        $"ownAward={_runFallbackDrops} listBroken={_itemListBroken} unknownItems={_runUnknownItems} errors={_runAwardErrors} awarded=[{DescribeItems(RunAwarded)}]";
+
+    internal static int RunItemDrops => _runItemDrops;
+
+    /// <summary>Prefix of InventoryComponent.SaveToProfile (the game's own end of run: EndGamePanelManager.ShowEndingScreen).
+    /// Logs the run's item summary and what is being saved, then starts a new run's counters.</summary>
+    internal static void OnSaveToProfile(InventoryComponent inv)
+    {
+        var local = GameState.LocalPlayerEntity;
+        bool mine = local != null && local._inventory != null && local._inventory.Pointer == inv.Pointer;
+        if (!CoopRole.IsClientSide && !CoopRole.IsHostSide && _runItemDrops == 0) return;
+        var items = mine ? LocalItems() : new Dictionary<int, float>();
+        Plugin.StaticLog.LogInfo($"[SoulstoneCoop][loot] Run summary at SaveToProfile ({(CoopRole.IsClientSide ? "client" : "host")}, " +
+                                 $"{(mine ? "our player" : "not our player's inventory")}, alreadySaved={inv.SavedToProfile}): {RunItemSummary()}; saving items [{DescribeItems(items)}].");
+        _runItemDrops = _runBuiltItems = _runNativeDrops = _runNativeMissed = _runFallbackDrops = _runUnknownItems = _runAwardErrors = 0;
+        RunAwarded.Clear();
     }
 
     private static void LogTelemetry()
@@ -608,7 +827,7 @@ public static class LootSync
             Plugin.StaticLog.LogInfo(
                 $"[SoulstoneCoop][loot] Client: recv={_recv} replayed={_replayed} pending={Pending.Count} dropped={_dropped} xp={_recvXp} " +
                 $"builtItems={_builtItems} itemFallbacks={_itemFallbacks} errors={_replayErrors} blockedPuppetLoot={_blockedPuppetLoot} " +
-                $"blockedPortal={_blockedPortal} {ShareStats()} {LocalProgress()}");
+                $"blockedPortal={_blockedPortal} {ShareStats()} {LocalProgress()} | run items: {RunItemSummary()}");
         }
         _sent = _sentBytes = _sentItems = _sentPowerUps = _skippedPersonal = 0;
         _sentXp = 0;
@@ -678,6 +897,19 @@ public static class LootSyncProcessLootPatch
             Plugin.StaticLog.LogError($"[SoulstoneCoop] LootSyncProcessLootPatch: {ex}");
         }
         return true;
+    }
+}
+
+/// <summary>Issue #11: the game's own save of the run's inventory (EndGamePanelManager.ShowEndingScreen, every end of
+/// run). Log only: the run's item summary and what is being saved.</summary>
+[HarmonyPatch(typeof(InventoryComponent), nameof(InventoryComponent.SaveToProfile))]
+public static class LootSyncSaveToProfilePatch
+{
+    [HarmonyPrefix]
+    public static void Prefix(InventoryComponent __instance)
+    {
+        try { LootSync.OnSaveToProfile(__instance); }
+        catch (Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop] LootSyncSaveToProfilePatch: {ex.Message}"); }
     }
 }
 
