@@ -25,6 +25,8 @@ public static class UpdateCheck
     }
 
     private static ConfigEntry<bool>? _enabled;
+    /// <summary>[Updates] CheckForUpdates, for the Co-op panel's settings (read once, at startup).</summary>
+    internal static ConfigEntry<bool>? Enabled => _enabled;
     private static ConfigEntry<string>? _skipped;
     private static string? _fakeLatest, _urlOverride;
 

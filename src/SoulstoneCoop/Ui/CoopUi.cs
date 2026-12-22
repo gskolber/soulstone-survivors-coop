@@ -20,6 +20,7 @@ namespace SoulstoneCoop.Ui;
 ///   two sections (Steam invite, direct IP connection), the lobby's player list, the status and Disconnect. Its buttons
 ///   are game buttons (GameLook) and the IP field the newsletter form's. Esc (the game's cancel, which would open
 ///   "Quit game?") or the close button closes it.
+/// - 1.12.0: a Settings button (bottom right) swaps the lobby view for the mod's options (CoopSettings); Esc goes back.
 /// - A banner on the same DontDestroyOnLoad canvas for notices, in the menu and in runs.
 /// If the tab can't be cloned, a game-styled button in the top-right corner opens the panel instead.
 /// </summary>
@@ -137,6 +138,7 @@ public static class CoopUi
             bool tabOk = _tab != null;
             _fallbackButton!.SetActive(_inMenu && !tabOk && _tabFailures >= 3);
             AnimatePanel(_inMenu && _panelOpen);
+            CoopSettings.Tick(_inMenu && _panelOpen); // own try/catch: a failure only turns the settings view off
             if (_panel!.activeSelf) RefreshPanel();
             if (!_loggedFocus && _ipField != null && _ipField.isFocused)
             {
@@ -342,6 +344,11 @@ public static class CoopUi
             return false;
         }
         if (!_inMenu || !_panelOpen) return true;
+        if (CoopSettings.Back())
+        {
+            Plugin.StaticLog.LogInfo("[SoulstoneCoop][ui] Cancel pressed: settings -> lobby view.");
+            return false;
+        }
         Plugin.StaticLog.LogInfo("[SoulstoneCoop][ui] Cancel pressed: closing the Co-op panel.");
         _panelOpen = false;
         return false;
@@ -962,19 +969,23 @@ public static class CoopUi
         var crt = close.GetComponent<RectTransform>();
         Place(crt, new Vector2(1f, 1f), new Vector2(-22f, -22f), new Vector2(52f, 52f));
 
+        // The lobby view; the settings view (CoopSettings, 1.12.0) takes its place.
+        var main = GameLook.Rect(win, "Lobby");
+        GameLook.Stretch(main, 0f, 0f, 0f, 0f);
+
         // ---- left column: how to connect ----
         const float L = 50f, LW = 520f;
-        Header(win, "Header-Steam", "ui.sec_steam", L, 66f, LW);
-        _inviteButton = GameLook.Button(win, "Invite", Style.Primary, Loc.T("ui.invite"), OnInvite, 30f); // label set by RefreshPanel
+        Header(main, "Header-Steam", "ui.sec_steam", L, 66f, LW);
+        _inviteButton = GameLook.Button(main, "Invite", Style.Primary, Loc.T("ui.invite"), OnInvite, 30f); // label set by RefreshPanel
         _inviteLabel = _inviteButton.GetComponentInChildren<TextMeshProUGUI>(true);
         GameLook.TopLeft(_inviteButton.GetComponent<RectTransform>(), L, 126f, 310f, 64f);
-        _copyCodeButton = Track(GameLook.Button(win, "CopyCode", Style.Secondary, Loc.T("ui.copy_code"), OnCopyCode, 26f), "ui.copy_code");
+        _copyCodeButton = Track(GameLook.Button(main, "CopyCode", Style.Secondary, Loc.T("ui.copy_code"), OnCopyCode, 26f), "ui.copy_code");
         GameLook.TopLeft(_copyCodeButton.GetComponent<RectTransform>(), L + 324f, 135f, 196f, 46f);
 
-        Header(win, "Header-IP", "ui.sec_ip", L, 222f, LW);
+        Header(main, "Header-IP", "ui.sec_ip", L, 222f, LW);
         string lastAddress = DefaultAddress;
         try { if (!string.IsNullOrWhiteSpace(Plugin.LastAddress.Value)) lastAddress = Plugin.LastAddress.Value.Trim(); } catch { }
-        _ipField = GameLook.CloneInput(win, "Address", Loc.T("ui.ip_hint"), 28f) ?? MakeInputField(win, "Address");
+        _ipField = GameLook.CloneInput(main, "Address", Loc.T("ui.ip_hint"), 28f) ?? MakeInputField(main, "Address");
         var ph = _ipField.placeholder?.TryCast<TextMeshProUGUI>();
         if (ph != null) _labels.Add((ph, "ui.ip_hint"));
         _ipField.text = lastAddress;
@@ -982,14 +993,14 @@ public static class CoopUi
         _ipField.caretColor = AccentColor;
         _ipField.customCaretColor = true;
         GameLook.TopLeft(_ipField.GetComponent<RectTransform>(), L + 4f, 282f, 306f, 50f);
-        _pasteButton = Track(GameLook.Button(win, "Paste", Style.Secondary, Loc.T("ui.paste"), OnPaste, 26f), "ui.paste");
+        _pasteButton = Track(GameLook.Button(main, "Paste", Style.Secondary, Loc.T("ui.paste"), OnPaste, 26f), "ui.paste");
         GameLook.TopLeft(_pasteButton.GetComponent<RectTransform>(), L + 324f, 284f, 196f, 46f);
-        _joinButton = Track(GameLook.Button(win, "Join", Style.Primary, Loc.T("ui.join"), OnJoin, 30f), "ui.join");
+        _joinButton = Track(GameLook.Button(main, "Join", Style.Primary, Loc.T("ui.join"), OnJoin, 30f), "ui.join");
         GameLook.TopLeft(_joinButton.GetComponent<RectTransform>(), L, 346f, 250f, 60f);
-        _hostButton = Track(GameLook.Button(win, "Host", Style.Secondary, Loc.T("ui.host_ip"), OnHost, 26f), "ui.host_ip");
+        _hostButton = Track(GameLook.Button(main, "Host", Style.Secondary, Loc.T("ui.host_ip"), OnHost, 26f), "ui.host_ip");
         GameLook.TopLeft(_hostButton.GetComponent<RectTransform>(), L + 264f, 351f, 256f, 50f);
 
-        var statusBox = GameLook.Img(win, "Status-Frame", "Menu_Frame_Transparent", null, new Color(0f, 0f, 0f, 0.35f)).rectTransform;
+        var statusBox = GameLook.Img(main, "Status-Frame", "Menu_Frame_Transparent", null, new Color(0f, 0f, 0f, 0.35f)).rectTransform;
         GameLook.TopLeft(statusBox, L, 432f, LW, 150f);
         _status = GameLook.Text(statusBox, "Status", "", 25f, TextAlignmentOptions.TopLeft);
         _status.enableWordWrapping = true;
@@ -998,10 +1009,10 @@ public static class CoopUi
 
         // ---- right column: the lobby ----
         const float R = 620f, RW = 530f;
-        _playersTitle = Header(win, "Header-Players", null, R, 66f, RW);
-        for (int i = 0; i < MaxRows; i++) _rows.Add(MakeRow(win, i, R, 124f + i * 60f, RW));
+        _playersTitle = Header(main, "Header-Players", null, R, 66f, RW);
+        for (int i = 0; i < MaxRows; i++) _rows.Add(MakeRow(main, i, R, 124f + i * 60f, RW));
 
-        _leaveButton = Track(GameLook.Button(win, "Leave", Style.Secondary, Loc.T("ui.disconnect"), OnLeave, 28f), "ui.disconnect");
+        _leaveButton = Track(GameLook.Button(main, "Leave", Style.Secondary, Loc.T("ui.disconnect"), OnLeave, 28f), "ui.disconnect");
         var lrt = _leaveButton.GetComponent<RectTransform>();
         Place(lrt, new Vector2(0.5f, 0f), new Vector2(0f, 26f), new Vector2(300f, 58f));
 
@@ -1009,6 +1020,7 @@ public static class CoopUi
         version.color = new Color(1f, 1f, 1f, 0.4f);
         GameLook.TopLeft(version.rectTransform, 26f, WinH - 40f, 200f, 24f);
 
+        CoopSettings.Build(win, main); // the Settings / Back button, bottom right in both views
         _panel.SetActive(false);
     }
 
