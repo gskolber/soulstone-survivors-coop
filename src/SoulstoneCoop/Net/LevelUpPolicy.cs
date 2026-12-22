@@ -64,11 +64,13 @@ public static class LevelUpPolicy
         if (NetworkManager.HasPeer) _lastPeerAt = now;
         bool partner = NetworkManager.HasPeer || (_lastPeerAt > 0f && now - _lastPeerAt < PeerGraceSeconds);
         coop = (partner && Lobby.CoopSession.LocalInRun) || Ui.LevelUpShot.ForceCoop; // debug screenshots (--coop-ui-shot-levelup)
-        if (coop && UpgradePause.ModeOn && !Ui.LevelUpShot.ForceCoop)
+        if (coop && UpgradePause.ModeOn && !Ui.LevelUpShot.ForceCoop && !UpgradePause.LocalLetGo)
         {
             // 1.10.0 (issue #13): the popup pauses, for everyone (UpgradePause), on the game's own full panel, the one the
             // game makes for a paused world. Only a popup hidden and frozen by a boss cutscene / Crusade map change
             // leaves its pause out, so the cutscene can play out (the popup shows, and pauses, once it's over).
+            // A choice that no longer holds the match (the host's F4, UpgradePauseMaxSeconds, or we're down / dead)
+            // goes on below, as with the upgrade pause off: the others play on, so we don't stand still either.
             overlay = false;
             return UpgradePause.PopupHeld;
         }
@@ -115,7 +117,7 @@ public static class LevelUpPolicy
     private static string Describe(bool skip, bool overlay, bool coop) =>
         !skip ? (coop && UpgradePause.ModeOn ? "PAUSE (upgrade pause: everyone waits)" : "pause (solo)")
         : overlay ? "NO PAUSE (overlay)"
-        : coop && UpgradePause.ModeOn ? "NO PAUSE (held by a cutscene / map change)" : "NO PAUSE (full panel, debug)";
+        : coop && UpgradePause.ModeOn && !UpgradePause.LocalLetGo ? "NO PAUSE (held by a cutscene / map change)" : "NO PAUSE (full panel, debug)";
 
     private static void OnClosed(float now)
     {

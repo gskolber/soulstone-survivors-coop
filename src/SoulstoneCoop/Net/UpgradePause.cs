@@ -34,14 +34,27 @@ namespace SoulstoneCoop.Net;
 ///
 /// The pause is its own source, next to the Esc pause (PauseSync.RemotePaused, the host's F4 / menu lift) and the
 /// loading hold (RunSync.HoldForPartner): PauseSync forces timeScale 0 while any of them holds, and otherwise leaves
-/// the game's own value. F4 and closing a pause menu only touch the Esc pauses; this one only ends when the last
-/// selection is done. A player who leaves the session, or the run, stops counting at once.
+/// the game's own value. Closing a pause menu only touches the Esc pauses. A player who leaves the session, or the
+/// run, stops counting at once.
+/// Nobody holds the match forever: a selection stops holding it ("released") when
+///   - the host presses F4: every selection open right now is released, for everyone, until that player's next
+///     upgrade opens (a pick that opens the next queued one counts as a new upgrade);
+///   - it has held the match for [Coop] UpgradePauseMaxSeconds (the host's, default 60 s, 0 = no limit), counted
+///     again from each pick;
+///   - that player is down or dead (the host's view or their own): nobody can revive anyone in a frozen match.
+/// A released player's popup stays open and works as with the upgrade pause off: no pause for them either (the compact
+/// panel), and the others play on. The host decides, and sends who is released in the mask packet with the number of
+/// the selection it released (each player numbers its own selections: a new popup, or a pick, is a new number), so a
+/// late packet never releases the next selection.
+/// Queued requests only count while the game would open the popup by itself: not under the pause menu, the Crusade map
+/// choice or a tutorial hint (the popup doesn't open there; one already on screen still counts).
 /// Stale state: every report and every mask carries the (run id, stage) of the run it belongs to (RunSync.LocalMatch)
 /// and a sequence number; a report of another run / stage never counts, and an older sequence is dropped.
 /// </summary>
 public static class UpgradePause
 {
     internal static ConfigEntry<bool> Enabled = null!;
+    internal static ConfigEntry<float> MaxSeconds = null!;
 
     private const float ReportRefreshSeconds = 2f;
     private const float BarrierRefreshSeconds = 2f;
@@ -55,6 +68,11 @@ public static class UpgradePause
             "match is paused for everyone until every player has picked every queued choice; each player picks on the game's " +
             "own panel. false = nothing pauses and the choice opens as the compact panel you keep playing under. The host's " +
             "value decides for everyone.");
+        MaxSeconds = cfg.Bind("Coop", "UpgradePauseMaxSeconds", 60f, new ConfigDescription(
+            "Host, with UpgradeSelectionPause on: the longest one player's upgrade choice holds the match (seconds, counted again " +
+            "from each pick). After that the others play on while that player still picks, without a pause (as with " +
+            "UpgradeSelectionPause off). The host's F4 also lets the match go on at once. 0 = no limit.",
+            new AcceptableValueRange<float>(0f, 600f)));
     }
 
     private static bool _hooked;
@@ -84,6 +102,40 @@ public static class UpgradePause
     /// <summary>Requests in our popup's queue (the one on screen included).</summary>
     public static int LocalQueued { get; private set; }
 
+    /// <summary>Our pending selection counts for the match: pending, and we're neither down nor dead.</summary>
+    public static bool LocalCounts { get; private set; }
+
+    /// <summary>Number of our current selection (a new popup, or a pick that opens the next queued one, is a new one):
+    /// the host releases a selection by this number.</summary>
+    private static byte _localHoldId;
+
+    /// <summary>Our current selection no longer holds the match: released by the host (F4, the time limit, down).</summary>
+    public static bool LocalReleased
+    {
+        get
+        {
+            byte me = Players.MySlot;
+            if (me >= Players.MaxSlots || !LocalCounts) return false;
+            if (NetworkManager.Role == NetRole.Host)
+            {
+                var h = Holds[me];
+                return h.Active && h.Id == _localHoldId && h.Reason != ReleaseNone;
+            }
+            if (NetworkManager.Role != NetRole.Client || !NetworkManager.HasPeer) return false;
+            return (_hostReleased & (1 << me)) != 0 && _hostReleasedId[me] == _localHoldId;
+        }
+    }
+
+    /// <summary>LevelUpPolicy: our popup doesn't hold the match (released, or we're down / dead), so it works as with the
+    /// upgrade pause off (no pause, the compact panel).</summary>
+    public static bool LocalLetGo => LocalReleased || LocalOut();
+
+    private static bool LocalOut()
+    {
+        try { return Life.CoopLife.LocalOut; }
+        catch { return false; }
+    }
+
     private static int _heldFrame = -100;
 
     /// <summary>CrusadeLevelUpTransitionPatch: the popup's update is held this frame (boss cutscene, Crusade map change).</summary>
@@ -104,9 +156,9 @@ public static class UpgradePause
     {
         get
         {
-            if (!ModeOn || !CoopSession.LocalInRun) return 0;
+            if (!ModeOn || !CoopSession.LocalInRun || Players.MySlot >= Players.MaxSlots) return 0;
             int mine = 1 << Players.MySlot;
-            int mask = LocalPending ? mine : 0;
+            int mask = LocalCounts && !LocalReleased ? mine : 0;
             if (NetworkManager.Role == NetRole.Host) return mask | (_hostComputed & ~mine);
             if (NetworkManager.Role != NetRole.Client || !NetworkManager.HasPeer) return mask;
             // Ours from our own state (no round trip); the others from the host, minus anyone who left meanwhile.
@@ -125,7 +177,7 @@ public static class UpgradePause
 
     /// <summary>Someone else's selection holds our match right now (PauseSync forces timeScale 0). Our own popup pauses
     /// us through the game's own LevelUpTime.</summary>
-    public static bool FreezesUs => NetworkManager.HasPeer && (GlobalMask & ~(1 << Players.MySlot)) != 0;
+    public static bool FreezesUs => NetworkManager.HasPeer && Players.MySlot < Players.MaxSlots && (GlobalMask & ~(1 << Players.MySlot)) != 0;
 
     // =====================================================================================
     // Per frame (CoopBehaviour.Update)
@@ -143,7 +195,7 @@ public static class UpgradePause
             int queued = 0;
             if (NetworkManager.Role != NetRole.None && CoopSession.LocalInRun && GameManagerUtil.HasGameManager)
                 ReadLocalPanel(out pending, out queued);
-            SetLocal(pending, queued);
+            SetLocal(pending, queued, pending && !LocalOut());
 
             if (NetworkManager.Role == NetRole.Host) HostRecompute();
             else if (NetworkManager.Role == NetRole.Client) ClientReport();
@@ -177,15 +229,37 @@ public static class UpgradePause
         bool autoOpen = true;
         try { var prefs = Global.GamePreferences; if (prefs != null) autoOpen = prefs.AutoLevelUpEnabled; } catch { }
         if (PopupHeld) return; // hidden and frozen by a cutscene / map change: counts again once it shows
-        pending = visible || (queued > 0 && autoOpen);
+        // Queued requests only count while the game would open the popup by itself now (one already up counts anyway).
+        pending = visible || (queued > 0 && autoOpen && !PanelOnTop(ui));
     }
 
-    private static void SetLocal(bool pending, int queued)
+    /// <summary>A screen over the gameplay that the popup doesn't open under: the pause menu, the Crusade map choice, a
+    /// tutorial hint (GameplayUIManager.UpdateAll doesn't run the popup's update under the last two).</summary>
+    private static bool PanelOnTop(GameplayUIManager ui)
     {
-        if (pending == LocalPending && queued == LocalQueued) return;
+        try
+        {
+            var pause = ui.PausePanel;
+            if (pause != null && pause.IsPaused) return true;
+            var crusade = ui.CrusadeMapSelection;
+            if (crusade != null && crusade.IsOpen) return true;
+            var tutorial = ui.TutorialHintPanel;
+            return tutorial != null && tutorial.IsOpen;
+        }
+        catch { return false; }
+    }
+
+    private static void SetLocal(bool pending, int queued, bool counts)
+    {
+        if (pending == LocalPending && queued == LocalQueued && counts == LocalCounts) return;
         bool was = LocalPending;
+        // A new selection: one that starts counting, or a pick (the queue went down) with the next one coming up.
+        if (counts && (!LocalCounts || queued < LocalQueued)) _localHoldId++;
+        if (counts != LocalCounts && NetworkManager.Role != NetRole.None && pending && was)
+            Plugin.StaticLog.LogInfo($"{Tag} Our selection {(counts ? "counts for the match again (back up)" : "no longer counts for the match (down / dead)")}.");
         LocalPending = pending;
         LocalQueued = queued;
+        LocalCounts = counts;
         _reportDirty = true;
         if (NetworkManager.Role == NetRole.None) return;
         string me = $"player {Players.MySlot} ({CoopSession.Local.Name})";
@@ -219,9 +293,11 @@ public static class UpgradePause
     {
         Plugin.StaticLog.LogInfo($"{Tag} Reset for a new run / stage.");
         _hostMask = 0;
+        _hostReleased = 0;
         _hostMaskSeqKnown = false;
         _reportDirty = true;
         _barrierDirty = true;
+        for (int s = 0; s < Players.MaxSlots; s++) Holds[s] = new HoldState();
         DropStale();
     }
 
@@ -233,7 +309,7 @@ public static class UpgradePause
             if (!st.Known) continue;
             if (st.Run == 0 || !SameRun(st.Run, st.Stage)) { st.Pending = false; st.Queued = 0; }
         }
-        if (_hostMaskRun != 0 && !SameRun(_hostMaskRun, _hostMaskStage)) _hostMask = 0;
+        if (_hostMaskRun != 0 && !SameRun(_hostMaskRun, _hostMaskStage)) { _hostMask = 0; _hostReleased = 0; }
     }
 
     // =====================================================================================
@@ -257,8 +333,9 @@ public static class UpgradePause
         w.Put(_tagRun);
         w.Put(_tagStage);
         w.Put(++_reportSeq);
-        w.Put((byte)(LocalPending ? 1 : 0));
+        w.Put((byte)(LocalCounts ? 1 : 0)); // pending, and neither down nor dead
         w.Put((byte)Mathf.Clamp(LocalQueued, 0, 255));
+        w.Put(_localHoldId);
         NetworkManager.SendTo(Players.HostSlot, w, DeliveryMethod.ReliableOrdered);
     }
 
@@ -271,6 +348,27 @@ public static class UpgradePause
         public bool Known, Pending;
         public int Queued, Run, Stage;
         public ushort Seq;
+        public byte HoldId;
+    }
+
+    private const byte ReleaseNone = 0, ReleaseLift = 1, ReleaseCap = 2, ReleaseDown = 3;
+
+    /// <summary>Host: one player's current selection, as far as holding the match goes.</summary>
+    private sealed class HoldState
+    {
+        public bool Active;     // counted at the last recompute
+        public byte Id;         // that player's number for it
+        public float Since;     // when it started holding (again after each pick, or after getting back up)
+        public byte Released;   // ReleaseLift / ReleaseCap: until that player's next selection
+        public byte Reason;     // what releases it right now (Released, or ReleaseDown while down)
+    }
+
+    private static readonly HoldState[] Holds = CreateHolds();
+    private static HoldState[] CreateHolds()
+    {
+        var a = new HoldState[Players.MaxSlots];
+        for (int i = 0; i < a.Length; i++) a[i] = new HoldState();
+        return a;
     }
 
     private static readonly SlotState[] Slots = CreateSlots();
@@ -294,6 +392,7 @@ public static class UpgradePause
         ushort seq = r.GetUShort();
         bool pending = r.GetByte() != 0;
         int queued = r.GetByte();
+        byte holdId = r.AvailableBytes >= 1 ? r.GetByte() : (byte)0;
         byte slot = PacketRouter.From;
         if (NetworkManager.Role != NetRole.Host || slot >= Players.MaxSlots || slot == Players.MySlot || !Players.IsPresent(slot)) return;
         var st = Slots[slot];
@@ -305,7 +404,7 @@ public static class UpgradePause
             return;
         }
         bool changed = !st.Known || st.Pending != pending || st.Queued != queued;
-        st.Known = true; st.Seq = seq; st.Pending = pending; st.Queued = queued; st.Run = run; st.Stage = stage;
+        st.Known = true; st.Seq = seq; st.Pending = pending; st.Queued = queued; st.Run = run; st.Stage = stage; st.HoldId = holdId;
         if (changed && (pending || queued > 0))
             Plugin.StaticLog.LogInfo($"{Tag} Player {slot} ({CoopSession.NameOf(slot)}) reports: pending={pending}, queued requests={queued}.");
         HostRecompute();
@@ -313,30 +412,111 @@ public static class UpgradePause
 
     private static void HostRecompute()
     {
-        int mask = 0;
-        if (CoopSession.LocalInRun)
+        int mask = 0, released = 0;
+        float now = Time.unscaledTime;
+        float cap = MaxSeconds?.Value ?? 60f;
+        if (!(cap > 0f)) cap = 0f; // 0 = no limit
+        bool mode = Enabled?.Value ?? true;
+        bool inRun = CoopSession.LocalInRun;
+        for (byte s = 0; s < Players.MaxSlots; s++)
         {
-            if (LocalPending) mask |= 1 << Players.MySlot;
-            foreach (var s in Players.Others)
+            bool counts = false, down = false;
+            byte id = 0;
+            if (inRun && mode)
             {
-                var st = Slots[s];
-                if (st.Known && st.Pending && CoopSession.InRun(s) && SameRun(st.Run, st.Stage)) mask |= 1 << s;
+                if (s == Players.MySlot) { counts = LocalCounts; id = _localHoldId; }
+                else if (Players.IsPresent(s))
+                {
+                    var st = Slots[s];
+                    counts = st.Known && st.Pending && CoopSession.InRun(s) && SameRun(st.Run, st.Stage);
+                    id = st.HoldId;
+                    if (counts) down = RemoteDown(s);
+                }
             }
+            if (!UpdateHold(s, counts, id, down, now, cap)) continue;
+            if (Holds[s].Reason == ReleaseNone) mask |= 1 << s;
+            else released |= 1 << s;
         }
         _hostComputed = mask;
         if (!NetworkManager.HasPeer) return;
-        bool mode = Enabled?.Value ?? true;
-        float now = Time.unscaledTime;
         bool periodic = now >= _barrierAt && (CoopSession.LocalInRun || CoopSession.AnyRemoteInRun);
-        if (!_barrierDirty && !periodic && mask == _hostSent && mode == _hostSentMode) return;
+        if (!_barrierDirty && !periodic && mask == _hostSent && mode == _hostSentMode && released == _hostSentReleased) return;
         _barrierDirty = false;
         _barrierAt = now + BarrierRefreshSeconds;
         _hostSent = mask;
         _hostSentMode = mode;
-        NetworkManager.Send(BarrierPacket(mask, mode), DeliveryMethod.ReliableOrdered);
+        _hostSentReleased = released;
+        NetworkManager.Send(BarrierPacket(mask, mode, released), DeliveryMethod.ReliableOrdered);
     }
 
-    private static NetDataWriter BarrierPacket(int mask, bool mode)
+    private static int _hostSentReleased;
+
+    private static bool RemoteDown(byte slot)
+    {
+        try { return Life.CoopLife.IsRemoteDown(slot); }
+        catch { return false; }
+    }
+
+    /// <summary>Host: one player's selection at this recompute. True when it counts (pending, in our run); its Reason
+    /// then says whether it holds the match (ReleaseNone) or not.</summary>
+    private static bool UpdateHold(byte slot, bool counts, byte id, bool down, float now, float cap)
+    {
+        var h = Holds[slot];
+        if (!counts)
+        {
+            h.Active = false;
+            h.Released = h.Reason = ReleaseNone;
+            return false;
+        }
+        if (!h.Active || h.Id != id)
+        {
+            // A new selection of that player (or the first one we see): it holds the match, with a fresh clock.
+            if (h.Active && h.Reason != ReleaseNone) _barrierDirty = true;
+            h.Active = true;
+            h.Id = id;
+            h.Since = now;
+            h.Released = h.Reason = ReleaseNone;
+        }
+        if (down) h.Since = now; // the clock starts again once they're back up
+        else if (h.Released == ReleaseNone && cap > 0f && now - h.Since >= cap)
+        {
+            h.Released = ReleaseCap;
+            Plugin.StaticLog.LogInfo($"{Tag} Player {slot} ({CoopSession.NameOf(slot)}) has held the match for {cap:F0} s with one choice " +
+                "(UpgradePauseMaxSeconds): the others play on, that player keeps choosing without a pause.");
+        }
+        byte reason = h.Released != ReleaseNone ? h.Released : down ? ReleaseDown : ReleaseNone;
+        if (reason != h.Reason)
+        {
+            if (reason == ReleaseDown) Plugin.StaticLog.LogInfo($"{Tag} Player {slot} ({CoopSession.NameOf(slot)}) is down with a choice open: it doesn't hold the match.");
+            else if (reason == ReleaseNone) Plugin.StaticLog.LogInfo($"{Tag} Player {slot} ({CoopSession.NameOf(slot)}) is back up with a choice open: it holds the match again.");
+            h.Reason = reason;
+            _barrierDirty = true;
+        }
+        return true;
+    }
+
+    /// <summary>F4 on the host: every selection open right now stops holding the match, for everyone, until that
+    /// player's next one. True if any was released.</summary>
+    internal static bool HostLift()
+    {
+        if (NetworkManager.Role != NetRole.Host || !(Enabled?.Value ?? true)) return false;
+        HostRecompute(); // this frame's selections
+        var who = new List<string>();
+        for (byte s = 0; s < Players.MaxSlots; s++)
+        {
+            var h = Holds[s];
+            if (!h.Active || h.Released != ReleaseNone) continue;
+            h.Released = ReleaseLift;
+            who.Add($"{s} ({CoopSession.NameOf(s)})");
+        }
+        if (who.Count == 0) return false;
+        Plugin.StaticLog.LogInfo($"{Tag} Host pressed F4: the choices of [{string.Join(", ", who)}] no longer hold the match (until their next upgrade).");
+        _barrierDirty = true;
+        HostRecompute();
+        return true;
+    }
+
+    private static NetDataWriter BarrierPacket(int mask, bool mode, int released)
     {
         var w = new NetDataWriter();
         w.Put((byte)PacketType.UpgradeBarrier);
@@ -345,6 +525,10 @@ public static class UpgradePause
         w.Put(++_barrierSeq);
         w.Put((ushort)mask);
         w.Put((byte)(mode ? 1 : 0));
+        // Released selections: bit per slot, then for each one, in slot order, its number and why.
+        w.Put((ushort)released);
+        for (int s = 0; s < Players.MaxSlots; s++)
+            if ((released & (1 << s)) != 0) { w.Put(Holds[s].Id); w.Put(Holds[s].Reason); }
         return w;
     }
 
@@ -352,7 +536,7 @@ public static class UpgradePause
     {
         if (NetworkManager.Role == NetRole.Host)
         {
-            if (slot < Players.MaxSlots) Slots[slot] = new SlotState(); // a new connection numbers its reports from scratch
+            if (slot < Players.MaxSlots) { Slots[slot] = new SlotState(); Holds[slot] = new HoldState(); } // a new connection numbers its reports from scratch
             _barrierDirty = true; // the newcomer gets the current mask (and the mode) right away
         }
         else
@@ -368,7 +552,9 @@ public static class UpgradePause
         var st = Slots[slot];
         bool wasPending = (st.Known && st.Pending) || (_hostMask & (1 << slot)) != 0;
         Slots[slot] = new SlotState();
+        Holds[slot] = new HoldState();
         _hostMask &= ~(1 << slot);
+        _hostReleased &= ~(1 << slot);
         if (wasPending)
             Plugin.StaticLog.LogInfo($"{Tag} Player {slot} ({CoopSession.NameOf(slot)}) left while a selection was pending: no longer waited for.");
         _barrierDirty = true;
@@ -383,9 +569,10 @@ public static class UpgradePause
 
     private static void ClearRemoteState()
     {
-        for (int s = 0; s < Players.MaxSlots; s++) Slots[s] = new SlotState();
+        for (int s = 0; s < Players.MaxSlots; s++) { Slots[s] = new SlotState(); Holds[s] = new HoldState(); }
         _hostMask = 0;
-        _hostComputed = LocalPending ? 1 << Players.MySlot : 0;
+        _hostReleased = 0;
+        _hostComputed = LocalCounts && Players.MySlot < Players.MaxSlots ? 1 << Players.MySlot : 0;
         _hostSent = -1;
         _hostMaskSeqKnown = false;
         _hostModeKnown = false;
@@ -395,7 +582,9 @@ public static class UpgradePause
     // Client: the host's mask
     // =====================================================================================
 
-    private static int _hostMask, _hostMaskRun, _hostMaskStage;
+    private static int _hostMask, _hostMaskRun, _hostMaskStage, _hostReleased;
+    private static readonly byte[] _hostReleasedId = new byte[Players.MaxSlots];
+    private static readonly byte[] _hostReleasedWhy = new byte[Players.MaxSlots];
     private static bool _hostModeKnown, _hostModeOn, _hostMaskSeqKnown;
     private static ushort _hostMaskSeq;
     private static bool _staleLogged;
@@ -405,8 +594,22 @@ public static class UpgradePause
     {
         int run = r.GetInt(), stage = r.GetInt();
         ushort seq = r.GetUShort();
-        int mask = r.GetUShort();
+        int mask = r.GetUShort() & AllSlots;
         byte flags = r.GetByte();
+        int released = 0;
+        Span<byte> ids = stackalloc byte[Players.MaxSlots];
+        Span<byte> why = stackalloc byte[Players.MaxSlots];
+        if (r.AvailableBytes >= 2)
+        {
+            released = r.GetUShort() & AllSlots;
+            for (int s = 0; s < Players.MaxSlots; s++)
+            {
+                if ((released & (1 << s)) == 0) continue;
+                if (r.AvailableBytes < 2) { released &= (1 << s) - 1; break; } // cut short: only the ones read
+                ids[s] = r.GetByte();
+                why[s] = r.GetByte();
+            }
+        }
         if (NetworkManager.Role != NetRole.Client || PacketRouter.From != Players.HostSlot) return;
         if (_hostMaskSeqKnown && (short)(seq - _hostMaskSeq) <= 0) return; // older than what we have
         _hostMaskSeqKnown = true;
@@ -421,13 +624,33 @@ public static class UpgradePause
             // The host is in another run / stage than ours (one of us is changing scene): its mask isn't about us.
             if (mask != 0 && !_staleLogged) { _staleLogged = true; Plugin.StaticLog.LogInfo($"{Tag} Host mask of run {run}/{stage} ignored (we are in {_tagRun}/{_tagStage})."); }
             _hostMask = 0;
+            _hostReleased = 0;
             return;
         }
         _staleLogged = false;
+        bool wasReleased = LocalReleased;
         _hostMask = mask;
         _hostMaskRun = run;
         _hostMaskStage = stage;
+        _hostReleased = released;
+        for (int s = 0; s < Players.MaxSlots; s++) { _hostReleasedId[s] = ids[s]; _hostReleasedWhy[s] = why[s]; }
+        if (LocalReleased && !wasReleased)
+        {
+            byte reason = _hostReleasedWhy[Players.MySlot];
+            Plugin.StaticLog.LogInfo($"{Tag} The host released our choice #{_localHoldId} ({ReasonName(reason)}): the others play on, we keep choosing without a pause.");
+            if (reason == ReleaseLift) CoopSession.Notice(Ui.Loc.Msg("nt.host_unpaused"), 5f);
+        }
     }
+
+    private const int AllSlots = (1 << Players.MaxSlots) - 1;
+
+    private static string ReasonName(byte reason) => reason switch
+    {
+        ReleaseLift => "host's F4",
+        ReleaseCap => "time limit",
+        ReleaseDown => "down",
+        _ => "?",
+    };
 
     // =====================================================================================
     // Logs
@@ -472,5 +695,18 @@ public static class UpgradePause
     }
 
     /// <summary>For other modules' logs (the cast watchdog): "pending=[0,2] freezesUs=True mode=on".</summary>
-    internal static string Summary() => $"upgradePause={(ModeOn ? "on" : "off")} pending=[{Describe(GlobalMask)}] freezesUs={FreezesUs}";
+    internal static string Summary() =>
+        $"upgradePause={(ModeOn ? "on" : "off")} pending=[{Describe(GlobalMask)}] released=[{Describe(ReleasedMask())}] freezesUs={FreezesUs}";
+
+    /// <summary>Choices still open that no longer hold the match, as this machine knows them.</summary>
+    private static int ReleasedMask()
+    {
+        if (NetworkManager.Role == NetRole.Host)
+        {
+            int m = 0;
+            for (int s = 0; s < Players.MaxSlots; s++) if (Holds[s].Active && Holds[s].Reason != ReleaseNone) m |= 1 << s;
+            return m;
+        }
+        return NetworkManager.Role == NetRole.Client ? _hostReleased : 0;
+    }
 }

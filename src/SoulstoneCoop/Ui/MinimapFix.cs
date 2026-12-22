@@ -16,7 +16,7 @@ namespace SoulstoneCoop.Ui;
 /// So: the state is sampled every frame while no popup is up; when a popup closes, if the minimap was showing just
 /// before it opened, is hidden 0.4 s after it closed, nothing else covers the screen (pause menu, end screen) and the
 /// player's own setting isn't "hidden", the same ShowOnPreferedPosition the key ends in is called once. The player's
-/// choice of position (Corner / Center / None) is never changed.
+/// choice of position (Corner / Center / None) is never changed. Only in a co-op session: without one, nothing here runs.
 /// </summary>
 public static class MinimapFix
 {
@@ -41,12 +41,14 @@ public static class MinimapFix
         catch { return MinimapScreenPosition.Corner; }
     }
 
-    /// <summary>Every frame (CoopBehaviour.Update), in solo and in co-op.</summary>
+    /// <summary>Every frame (CoopBehaviour.Update); does something only in a co-op session (single player stays the
+    /// game's own).</summary>
     internal static void Tick()
     {
         try
         {
-            if (!GameManagerUtil.HasGameManager) { _popupOpen = false; _closedAt = -1f; _lastShownClosed = false; return; }
+            bool coop = CoopRole.IsHostSide || CoopRole.IsClientSide;
+            if (!coop || !GameManagerUtil.HasGameManager) { _popupOpen = false; _closedAt = -1f; _lastShownClosed = false; return; }
             var ui = GameManagerUtil.GameplayUIManager;
             var anim = ui != null && ui.LevelUpPanel != null ? ui.LevelUpPanel.PowerUpAnimation : null;
             bool open = anim != null && (anim.CurrentTime > 0f || anim.TargetVisibility > 0f);

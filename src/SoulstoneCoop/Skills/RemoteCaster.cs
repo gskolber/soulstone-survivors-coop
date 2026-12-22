@@ -112,15 +112,25 @@ public static class RemoteCaster
 
     // ---------------- 1.10.0 (issue #8): a replica's pieces never outlive it ----------------
 
-    /// <summary>Every skill copy made this match (live or gone) and every caster recycled / lost this match: what the
-    /// update-loop guard (UpdateLoopGuard) may switch off when one of the game's update loops throws on it.</summary>
+    /// <summary>Every skill copy we hold right now, and every caster recycled / lost this match: what the update-loop
+    /// guard (UpdateLoopGuard) may switch off when one of the game's update loops throws on it. A copy's pointer leaves
+    /// the set when the copy goes (ForgetCopyPtr): once we drop our wrapper (Copy.Skill), the game may reuse that address
+    /// for a new object, and a pointer left behind could make the guard switch off, say, the local player's own skill.
+    /// The copy's pieces are stopped before it goes (StopInFlight).</summary>
     private static readonly HashSet<IntPtr> ReplicaSkillPtrs = new();
-    private static readonly HashSet<IntPtr> FormerCasterPtrs = new();
+    // A recycled caster goes back to the game's pool and stays alive; one destroyed with its scene would free its
+    // address, so its wrapper is kept here too (a strong handle: that address can't hold anything else while it's listed).
+    private static readonly Dictionary<IntPtr, Entity> FormerCasterPtrs = new();
     internal static int InFlightStopped;
+
+    private static void ForgetCopyPtr(Copy c)
+    {
+        if (c.Ptr != IntPtr.Zero) ReplicaSkillPtrs.Remove(c.Ptr);
+    }
 
     /// <summary>A stand-in of another player (a caster, live or recycled this match, or the host's proxy of a client).</summary>
     internal static bool IsReplicaOwner(Entity? e) =>
-        e != null && (IsCaster(e) || FormerCasterPtrs.Contains(e.Pointer) || RemoteProxy.IsProxy(e));
+        e != null && (IsCaster(e) || FormerCasterPtrs.ContainsKey(e.Pointer) || RemoteProxy.IsProxy(e));
 
     /// <summary>A skill copy made here for another player, or any skill whose caster is one of those stand-ins.</summary>
     internal static bool IsReplicaSkill(Skill? s)
@@ -132,11 +142,11 @@ public static class RemoteCaster
         return IsReplicaOwner(owner);
     }
 
-    /// <summary>A skill copy made here for another player this match (not the stand-in's own built-in skills).</summary>
+    /// <summary>A skill copy made here for another player that we still hold (not the stand-in's own built-in skills).</summary>
     internal static bool IsCopy(Skill? s) => s != null && ReplicaSkillPtrs.Contains(s.Pointer);
 
     /// <summary>A stand-in that is gone (a caster recycled or lost this match).</summary>
-    internal static bool IsFormerCaster(Entity? e) => e != null && FormerCasterPtrs.Contains(e.Pointer) && !IsCaster(e);
+    internal static bool IsFormerCaster(Entity? e) => e != null && FormerCasterPtrs.ContainsKey(e.Pointer) && !IsCaster(e);
 
     /// <summary>The copy is still one of a live caster's (its caster is up and holds it).</summary>
     internal static bool IsLiveCopy(Skill s)
@@ -194,10 +204,7 @@ public static class RemoteCaster
         try
         {
             var owned = new List<Component>();
-            foreach (var p in UnityEngine.Object.FindObjectsOfType<SkillProjectile>())
-                if (p != null && p.Skill != null && ptrs.Contains(p.Skill.Pointer)) owned.Add(p);
-            foreach (var a in UnityEngine.Object.FindObjectsOfType<SkillAreaEffect>())
-                if (a != null && a.Skill != null && ptrs.Contains(a.Skill.Pointer)) owned.Add(a);
+            CollectLivePieces(ptrs, owned);
             foreach (var o in owned)
             {
                 try
@@ -214,6 +221,39 @@ public static class RemoteCaster
         InFlightStopped += effects + pieces;
         if (effects + pieces > 0)
             Plugin.StaticLog.LogInfo($"[SoulstoneCoop][casts] {why}: stopped {effects} running effect(s) and {pieces} projectile(s)/area(s) of {ptrs.Count} replayed skill(s) before removing them.");
+    }
+
+    /// <summary>The live projectiles / areas fired by these skills. Read from the game's own update lists
+    /// (SkillProjectile / SkillAreaEffect.Instances: every enabled piece, what their UpdateAll walks; OnDisable takes a
+    /// recycled one out) instead of two FindObjectsOfType scans of the whole scene for every removed copy.</summary>
+    private static void CollectLivePieces(HashSet<IntPtr> skillPtrs, List<Component> owned)
+    {
+        var projectiles = SkillProjectile.Instances;
+        if (projectiles != null)
+        {
+            var arr = projectiles.Elements;
+            int n = arr != null ? Math.Min(projectiles.Count, arr.Length) : 0;
+            for (int i = 0; i < n; i++)
+            {
+                var p = arr![i];
+                if (p == null) continue;
+                var s = p.Skill;
+                if (s != null && skillPtrs.Contains(s.Pointer)) owned.Add(p);
+            }
+        }
+        var areas = SkillAreaEffect.Instances;
+        if (areas != null)
+        {
+            var arr = areas.Elements;
+            int n = arr != null ? Math.Min(areas.Count, arr.Length) : 0;
+            for (int i = 0; i < n; i++)
+            {
+                var a = arr![i];
+                if (a == null) continue;
+                var s = a.Skill;
+                if (s != null && skillPtrs.Contains(s.Pointer)) owned.Add(a);
+            }
+        }
     }
 
     private static void RemoveReplicaSummons()
@@ -541,12 +581,17 @@ public static class RemoteCaster
     /// <summary>Scene gone: just drop the references (the objects went with it).</summary>
     private static void ForgetCaster(Caster c)
     {
-        if (c.Ptr != IntPtr.Zero) { CasterPtrs.Remove(c.Ptr); FormerCasterPtrs.Add(c.Ptr); }
+        if (c.Ptr != IntPtr.Zero)
+        {
+            CasterPtrs.Remove(c.Ptr);
+            if (c.Entity is not null) FormerCasterPtrs[c.Ptr] = c.Entity; // the wrapper, even Unity-destroyed: see FormerCasterPtrs
+        }
         if (c.StatsPtr != IntPtr.Zero) StatsPtrs.Remove(c.StatsPtr);
         c.Entity = null;
         c.StatsPtr = IntPtr.Zero;
         c.Ptr = IntPtr.Zero;
         c.Character = null;
+        foreach (var copy in c.Copies.Values) ForgetCopyPtr(copy); // gone with the caster / scene
         c.Copies.Clear();
         c.FailedKeys.Clear();
         c.Channeling.Clear();
@@ -596,6 +641,9 @@ public static class RemoteCaster
     private static void DestroyCopy(Copy c, bool inFlightStopped = false)
     {
         if (!inFlightStopped) StopInFlight(new[] { c }, $"copy '{c.Key}' removed");
+        // Its pieces are stopped and the copy goes: once our wrapper lets go of it, the game may put a new object at
+        // that address (the local player's own skill...), which the update-loop guard must never take for a replica.
+        ForgetCopyPtr(c);
         try
         {
             if (c.Skill == null) return;
@@ -628,6 +676,7 @@ public static class RemoteCaster
         {
             if (c.Skill != null) return c;
             caster.Copies.Remove(key);
+            ForgetCopyPtr(c); // destroyed under us
         }
         if (caster.FailedKeys.Contains(key) || caster.Entity == null) return null;
 
