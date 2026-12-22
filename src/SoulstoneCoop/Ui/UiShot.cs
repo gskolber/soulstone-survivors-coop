@@ -121,8 +121,21 @@ public static class UiShot
                 UnityEngine.Object.FindObjectOfType<MenuManager>()?.QuitScreenPanel?.Open();
                 Next(1f);
                 return;
-            case 14: Shot("11-menu-banner"); Next(0.5f); return;
-            case 15: Finish(); return;
+            case 14: Shot("11-menu-banner"); CoopUi.DebugOpen(true); CoopSettings.DebugShow(true); Next(1.5f); return;
+            // 1.12.0: the settings view, alone, with a row picked by the keys, as host (sizes locked) and as a guest.
+            case 15: Shot("12-settings"); CoopSettings.DebugFocus(8); Next(0.4f); return;
+            case 16: Shot("13-settings-focus"); CoopSettings.DebugStep(8, +1); Next(0.4f); return; // writes the .cfg...
+            case 17: Shot("13b-settings-changed"); Next(0.1f); return;
+            case 18: CoopSettings.DebugStep(8, -1); CoopSettings.DebugFocus(6); CoopUi.DebugFake = CoopUi.FakeState.Hosting; Next(0.6f); return; // ...and back
+            case 19: Shot("14-settings-hosting"); CoopSettings.DebugFocus(-1); CoopUi.DebugFake = CoopUi.FakeState.Client; Next(0.6f); return;
+            case 20: Shot("15-settings-guest"); Next(0.3f); return; // (the PNG is taken at the end of the frame)
+            case 21:
+                CoopUi.DebugFake = CoopUi.FakeState.None;
+                UnityEngine.Object.FindObjectOfType<MenuManager>()?.QuitScreenPanel?.Open(); // Esc: back to the lobby view
+                Next(1f);
+                return;
+            case 22: Shot("16-settings-esc"); Next(0.3f); return;
+            case 23: Finish(); return;
             case 200: DemoFrame(); return;
             case 100: Shot("gallery"); Next(0.5f); return;
             case 101: Finish(); return;

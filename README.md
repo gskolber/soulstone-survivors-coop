@@ -86,6 +86,8 @@ Next, in order (details in [`docs/roadmap.md`](docs/roadmap.md)):
 
 `BepInEx/config/com.kolber.soulstonecoop.cfg` (created on first launch):
 
+Most of them can also be changed in the game: main menu → **Co-op** tab → **Settings** (saved to the same file).
+
 | Setting | Default | Meaning |
 |---|---|---|
 | `[Coop] UpgradeSelectionPause` | `true` | Host (decides for everyone): while any player in the run has an upgrade choice open or queued, the whole match is paused for everyone until all have picked; each player picks on the game's own panel. The host's **F4** lets the match go on at once (the open choices stay open, without the pause). `false` = no pause, the compact panel below |
