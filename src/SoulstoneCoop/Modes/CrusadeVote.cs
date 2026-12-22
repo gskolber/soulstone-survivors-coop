@@ -273,7 +273,7 @@ public static partial class CrusadeSync
         int n = r.GetByte();
         var opts = new List<string>();
         for (int i = 0; i < n; i++) opts.Add(r.GetString());
-        if (NetworkManager.Role != NetRole.Client || !IsCrusade || !CoopSession.LocalInRun || CoopSession.StageTransition) return;
+        if (!FromHost || !IsCrusade || !CoopSession.LocalInRun || CoopSession.StageTransition) return; // 1.12.0: the host's only
         bool sameSession = _vActive && session == _vSession;
         if (!sameSession) ResetVote();
         _vActive = true;
@@ -299,7 +299,7 @@ public static partial class CrusadeSync
         int n = r.GetByte();
         var votes = new Dictionary<byte, string>();
         for (int i = 0; i < n; i++) { byte s = r.GetByte(); votes[s] = r.GetString(); }
-        if (NetworkManager.Role != NetRole.Client || !_vActive || session != _vSession) return;
+        if (!FromHost || !_vActive || session != _vSession) return; // 1.12.0: the host's only
         Votes.Clear();
         foreach (var kv in votes) Votes[kv.Key] = kv.Value;
         bool was = _vWinner != null;

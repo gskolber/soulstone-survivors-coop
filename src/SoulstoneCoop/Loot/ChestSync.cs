@@ -121,6 +121,8 @@ public static class ChestSync
     {
         Tracked.Clear();
         TrackedByTrigger.Clear(); // KnownTasks: the destroyed ones drop out of the poll by themselves
+        TaskPoses.Clear();        // 1.12.0: keyed by the scene's MapTasks, gone with it (a reused pointer would get an old spot)
+        AddressWaitSince.Clear();
         ClearMirrors("local scene gone");
     }
 

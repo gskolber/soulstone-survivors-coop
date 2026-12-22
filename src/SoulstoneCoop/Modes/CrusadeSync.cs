@@ -195,11 +195,74 @@ public static partial class CrusadeSync
         }
         var panel = Panel;
         if (panel != null && panel.IsOpen) return; // already choosing
+        if (!HostPortalOpen(kind, out string why))
+        {
+            // 1.12.0: the guest's portal is its own (its scene, its titan blood): the host's must be open too.
+            if (PortalRefusalsLogged.Add(kind))
+                Plugin.StaticLog.LogInfo($"[SoulstoneCoop][crusade] Host: {name} asked for the {kind} portal - ignored, ours isn't open ({why}, {Where()}). Logged once per scene.");
+            return;
+        }
         Plugin.StaticLog.LogInfo($"[SoulstoneCoop][crusade] Host: {name} walked into the {kind} portal ({Where()}).");
         bool ran = EnterPortal(kind);
         if (!ran) Plugin.StaticLog.LogWarning($"[SoulstoneCoop][crusade] Host: no {kind} portal in this scene ({Where()}).");
         else if (kind == CrusadePortal.Unstable || kind == CrusadePortal.NextMap)
             CoopSession.Notice(Ui.Loc.Msg("nt.crusade_pick", ("name", name)), 6f);
+    }
+
+    private static readonly HashSet<CrusadePortal> PortalRefusalsLogged = new(); // host: one log per kind per scene
+
+    private static bool ActiveGo(GameObject? go) => go != null && go.activeInHierarchy;
+
+    /// <summary>1.12.0, host: the portal a guest walked into is open on our side too (GameAssembly 1.5.3.2):
+    ///   - every Crusade portal first goes through GameManagerUtil.ProcessOnPlayerEnterPortal (0x6EE750): false once
+    ///     GameData.EnterPortalObjective is completed (someone already went through), and an NRE while it is null (no
+    ///     portal opened in this scene yet);
+    ///   - lobby unstable portal: UnstablePortalTrigger turned on by OpenPortalAndObjective (0x41EFB0); goblin cave's the
+    ///     same (0x434130);
+    ///   - primordial portal: PrimordialPortalObject turned on by the lobby's UpdateAll once every rune is lit (0x416A30);
+    ///   - a map's exit portal: EnabledPortal (UpdateAll, after the map's bosses); its goblin cave portal: also
+    ///     GoblinPortalTrigger, turned on with it only when the map rolled one.</summary>
+    private static bool HostPortalOpen(CrusadePortal kind, out string why)
+    {
+        why = "";
+        try
+        {
+            var obj = GameManagerUtil.GameData?.EnterPortalObjective;
+            if (obj == null) { why = "no portal objective yet"; return false; }
+            if (obj.Completed) { why = "already taken"; return false; }
+            switch (kind)
+            {
+                case CrusadePortal.Unstable:
+                    var lobby = LobbyGm;
+                    if (lobby != null) { if (ActiveGo(lobby.UnstablePortalTrigger)) return true; why = "unstable portal closed"; return false; }
+                    var cave = Cave;
+                    if (cave != null) { if (ActiveGo(cave.UnstablePortalTrigger)) return true; why = "unstable portal closed"; return false; }
+                    why = "no unstable portal here";
+                    return false;
+                case CrusadePortal.Primordial:
+                    var l = LobbyGm;
+                    if (l != null && ActiveGo(l.PrimordialPortalObject)) return true;
+                    why = l == null ? "not in the lobby" : "titan blood runes not all lit";
+                    return false;
+                case CrusadePortal.NextMap:
+                    var m = Map;
+                    if (m != null && m.EnabledPortal) return true;
+                    why = m == null ? "not on a Crusade map" : "exit portal not open";
+                    return false;
+                case CrusadePortal.GoblinCave:
+                    var g = Map;
+                    if (g != null && g.EnabledPortal && ActiveGo(g.GoblinPortalTrigger)) return true;
+                    why = g == null ? "not on a Crusade map" : "no goblin cave portal open";
+                    return false;
+            }
+            why = "unknown portal";
+            return false;
+        }
+        catch (Exception ex)
+        {
+            why = ex.Message;
+            return false;
+        }
     }
 
     private static bool EnterPortal(CrusadePortal kind)
@@ -285,7 +348,8 @@ public static partial class CrusadeSync
         bool clearLoad = r.GetBool();
         bool viaPanel = r.GetBool();
         int runId = r.GetInt(), stage = r.GetInt();
-        if (NetworkManager.Role != NetRole.Client) return;
+        if (!FromHost) return;
+        delay = Mathf.Clamp(Finite(delay), 0f, 30f);
 
         Plugin.StaticLog.LogInfo($"[SoulstoneCoop][crusade] Guest: host is loading {map} (map selection: {viaPanel}, {Where()}, local {CoopSession.LocalPlace}).");
         if (!Life.CoopLife.InMatchNow || CoopSession.StageTransition || Life.CoopLife.LeftAlone)
@@ -304,6 +368,7 @@ public static partial class CrusadeSync
         CoopSession.BeginStageTransition("following the host's Crusade map change");
         RunSync.OnClientFollowedStage(runId, stage);
         Life.CoopLife.PrepareForStageTransition();
+        if (viaPanel) GuestSaveCrusadeRecord();
         try
         {
             var panel = Panel;
@@ -348,6 +413,27 @@ public static partial class CrusadeSync
         }
     }
 
+    /// <summary>1.12.0, guest leaving a Crusade map through the host's map selection: what our own exit portal
+    /// (CrusadeGameManager.OnPlayerEnterPortal 0x410110, skipped here: OnPortalPrefix) does before its map selection,
+    /// for our own player. SaveCrusadeGameData (0x4105B0) only writes once the run's final boss is dead
+    /// (CrusadeData.HasKilledFinalBoss): the difficulty tier and dynamic level beaten, per character, in the profile.
+    /// The rest of the run's progress (titan blood, tier, level) goes from map to map in the CrusadeData
+    /// (SetCrusadeEndlessData), not through it. As the game: the match counts as a victory, then the save.</summary>
+    private static void GuestSaveCrusadeRecord()
+    {
+        try
+        {
+            var m = Map;
+            var data = m != null ? m._crusadeData : null;
+            if (data == null || !data.HasKilledFinalBoss) return;
+            var stats = data.MatchStats;
+            if (stats != null) stats.Result = MatchResult.Victory;
+            CrusadeGameManager.SaveCrusadeGameData(data);
+            Log($"Guest: our Crusade record saved (final boss beaten; tier {data.DifficultyTier}, level {data.DynamicEndlessLevel}), as our own exit portal would.");
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][crusade] Guest: saving our Crusade record: {ex.Message}"); }
+    }
+
     // =====================================================================================
     // Map selection panel
     // =====================================================================================
@@ -375,7 +461,7 @@ public static partial class CrusadeSync
 
     public static void OnChoosing(NetDataReader r)
     {
-        if (NetworkManager.Role != NetRole.Client) return;
+        if (!FromHost) return;
         CoopSession.Notice(Ui.Loc.Msg("nt.crusade_choosing"), 8f);
         Plugin.StaticLog.LogInfo("[SoulstoneCoop][crusade] Guest: the host is choosing the next map.");
     }
@@ -393,10 +479,50 @@ public static partial class CrusadeSync
     // Tick, scene teardown, debug
     // =====================================================================================
 
+    private static bool _hooked;
+    private static float _seenRunStart = float.NaN;
+
+    /// <summary>1.12.0, host: a guest's presence on the boss door / room entrance / titan blood runes is only what it
+    /// last said. A guest who drops (or reconnects) on one would keep filling it: its presence goes when it leaves,
+    /// when a slot joins again, and when our match starts.</summary>
+    private static void EnsureHooked()
+    {
+        if (_hooked) return;
+        _hooked = true;
+        Players.Left += slot =>
+        {
+            try { ForgetPresence(slot, "left"); }
+            catch (Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop][crusade] Players.Left: {ex.Message}"); }
+        };
+        Players.Joined += slot =>
+        {
+            try { ForgetPresence(slot, "joined"); }
+            catch (Exception ex) { Plugin.StaticLog.LogError($"[SoulstoneCoop][crusade] Players.Joined: {ex.Message}"); }
+        };
+    }
+
+    private static void ForgetPresence(byte slot, string why)
+    {
+        bool had = OnDoor.Remove(slot) | OnRoom.Remove(slot);
+        foreach (var set in GuestsOnRune.Values) had |= set.Remove(slot);
+        if (had) Log($"Host: slot {slot} {why}: no longer on the boss door / room entrance / titan blood runes.");
+    }
+
+    private static void MatchStartTick()
+    {
+        float start = CoopSession.LocalRunStartTime;
+        if (start.Equals(_seenRunStart)) return;
+        _seenRunStart = start;
+        OnDoor.Clear(); OnRoom.Clear();
+        GuestsOnRune.Clear();
+    }
+
     public static void Tick(float unscaledDeltaTime)
     {
         try
         {
+            EnsureHooked();
+            MatchStartTick();
             HandleHotkey();
             VoteTick(); // 1.11.0: map vote
             LeashTick();
@@ -418,7 +544,7 @@ public static partial class CrusadeSync
     /// with it; the next scene's is fresh (a pending level-up opens again there).</summary>
     internal static bool AllowLevelUpUpdate()
     {
-        if (!CoopSession.StageTransition || !IsCrusade) return true;
+        if (NetworkManager.Role == NetRole.None || !CoopSession.StageTransition || !IsCrusade) return true;
         if (_levelUpSkipped++ == 0) Log("Level-up popup paused until the next map (map change under way).");
         return false;
     }
@@ -446,6 +572,7 @@ public static partial class CrusadeSync
             Plugin.StaticLog.LogInfo($"[SoulstoneCoop][crusade] Scene gone: sent {_sent}, followed {_followed}, portal requests {_requests}, own loads refused {_refused}.");
         _sentThisScene = false;
         _allowedLoad = null;
+        PortalRefusalsLogged.Clear();
     }
 
     /// <summary>Test keys, host, Crusade: F7 opens the map selection in the lobby, a Crusade map or the goblin cave,
@@ -505,7 +632,10 @@ public static partial class CrusadeSync
     public static void OnDebugJump(NetDataReader r)
     {
         var at = GetV3(r);
-        if (NetworkManager.Role != NetRole.Client) return;
+        if (!FromHost || !IsCrusade) return;
+        // 1.12.0: a test key: only on a guest with the test keys on too, and only to a sane spot.
+        if (!Plugin.TestKeysOn) { Log("Guest: the host's F8 jump ignored (test keys off here)."); return; }
+        if (!SanePos(at)) return;
         TeleportLocal(at + new Vector3(1.5f, 0f, 1.5f), "the host's F8");
     }
 
@@ -565,8 +695,8 @@ public static partial class CrusadeSync
 
     public static void OnDoorState(NetDataReader r)
     {
-        int f = r.GetByte();
-        if (NetworkManager.Role != NetRole.Client) return;
+        int f = r.GetByte() & 7;
+        if (!FromHost) return;
         var door = Door();
         if (door == null) return;
         int had = DoorFlags(door);
@@ -607,9 +737,12 @@ public static partial class CrusadeSync
     internal static void OnHostBarrier(CrusadePlayerBarrier b, bool on)
     {
         if (b == null) return;
-        if (NetworkManager.Role == NetRole.None)
+        if (NetworkManager.Role == NetRole.None || (NetworkManager.Role == NetRole.Host && !CoopSession.Connected))
         {
-            if (on) SetColliders(b, true); // a pooled ring we freed in a co-op match holds again solo
+            // Solo, or hosting with nobody connected (1.12.0): the game's own ring. A pooled ring we freed in a co-op
+            // match holds again.
+            if (on) SetColliders(b, true);
+            else Areas.Remove(b.Pointer);
             return;
         }
         if (NetworkManager.Role != NetRole.Host) return;
@@ -653,11 +786,18 @@ public static partial class CrusadeSync
         var rot = new Quaternion(r.GetFloat(), r.GetFloat(), r.GetFloat(), r.GetFloat());
         var center = GetV3(r);
         float radius = r.GetFloat();
-        if (NetworkManager.Role != NetRole.Client) return;
+        if (!FromHost) return;
+        // 1.12.0: wire data clamped (a NaN radius or middle would teleport us to NaN in PullInside).
+        radius = Mathf.Clamp(Finite(radius), 0f, MaxRadius);
+        bool posOk = SanePos(pos), centerOk = SanePos(center);
+        if (!centerOk) { center = pos; radius = 0f; }
+        rot = SaneRot(rot);
         try
         {
             if (on)
             {
+                if (!posOk && !centerOk) { Log($"Guest: barrier #{id} '{name}' ignored (bad position)."); return; }
+                if (!posOk) pos = center;
                 if (!free) PullInside(center, radius, "guest");
                 var b = FindSceneBarrier(name, pos);
                 string via = "scene";
@@ -713,7 +853,7 @@ public static partial class CrusadeSync
     /// <summary>The local player, if outside the ring, is moved just inside it (as the game does for whoever is on the task).</summary>
     private static void PullInside(Vector3 center, float radius, string who)
     {
-        if (radius < 3f || Life.CoopLife.LocalDowned) return;
+        if (!(radius >= 3f) || radius > MaxRadius || !SanePos(center) || Life.CoopLife.LocalDowned) return; // NaN: out
         var local = GameState.LocalPlayerEntity;
         if (local == null) return;
         var p = local.transform.position;
@@ -808,10 +948,16 @@ public static partial class CrusadeSync
         public CrusadePlayerBarrier Barrier = null!;
         public string Name = "";
         public Vector3 Center;
-        public float Radius, Left;
+        public float Radius, Left, InsideFor;
         public int Shown = -1;
         public bool Empty;
     }
+
+    /// <summary>1.12.0: someone back in an area for this long fills its count up again (several short trips out no
+    /// longer add up to a reset).</summary>
+    private const float AreaRefillAfter = 3f;
+
+    private static float AreaFull => Mathf.Max(1f, Plugin.TaskAreaEmptySeconds.Value);
 
     private static readonly Dictionary<IntPtr, TaskArea> Areas = new();   // by barrier
     private static readonly List<IntPtr> AreaScratch = new();
@@ -829,7 +975,7 @@ public static partial class CrusadeSync
             Name = Enemies.EnemyPrefabKeys.StripClone(task.gameObject.name),
             Center = center,
             Radius = radius,
-            Left = Mathf.Max(1f, Plugin.TaskAreaEmptySeconds.Value),
+            Left = AreaFull,
         };
     }
 
@@ -837,6 +983,7 @@ public static partial class CrusadeSync
     {
         SweepTick();
         if (Areas.Count == 0) return;
+        bool alone = !CoopSession.Connected;
         float dt = Time.deltaTime; // scaled: a paused game doesn't count down
         AreaScratch.Clear();
         foreach (var kv in Areas)
@@ -846,15 +993,32 @@ public static partial class CrusadeSync
             try { stage = a.Task != null ? a.Task.Stage : MapTaskCompletionStage.None; } catch { }
             if (stage != MapTaskCompletionStage.Triggered) { AreaScratch.Add(kv.Key); continue; }
             bool empty = !AnyPlayerInside(a.Center, a.Radius);
+            if (alone && !empty)
+            {
+                // 1.12.0: everyone else left and we're in this task's ring: it holds again, as solo.
+                try { if (a.Barrier != null && a.Barrier._barriersOn) SetColliders(a.Barrier, true); }
+                catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][crusade] Host: task {a.Name} ring: {ex.Message}"); }
+                AreaScratch.Add(kv.Key);
+                Log($"Host: task {a.Name}: nobody else connected - its ring holds again (as solo).");
+                continue;
+            }
             if (!empty)
             {
                 if (a.Empty) Log($"Host: task {a.Name}: a player is back in the area ({a.Left:F1} s left on its count).");
                 a.Empty = false;
                 a.Shown = -1;
+                a.InsideFor += dt;
+                float full = AreaFull;
+                if (a.InsideFor >= AreaRefillAfter && a.Left < full)
+                {
+                    Log($"Host: task {a.Name}: a player stayed {AreaRefillAfter:F0} s in the area - its count is full again ({a.Left:F1} -> {full:F1} s).");
+                    a.Left = full;
+                }
                 continue;
             }
             if (!a.Empty) Log($"Host: task {a.Name}: area empty, {a.Left:F1} s before it resets.");
             a.Empty = true;
+            a.InsideFor = 0f;
             a.Left -= dt;
             int secs = Mathf.CeilToInt(Mathf.Max(0f, a.Left));
             if (a.Left <= 0f)
@@ -911,7 +1075,7 @@ public static partial class CrusadeSync
     {
         int secs = r.GetByte();
         bool reset = r.GetBool();
-        if (NetworkManager.Role != NetRole.Client) return;
+        if (!FromHost) return;
         ShowCountdown(secs, reset);
     }
 
@@ -1049,6 +1213,7 @@ public static partial class CrusadeSync
         _onDoorSent = _onRoomSent = false;
         _localOnDoor = _localOnRoom = false;
         _killCopy = null;
+        _rewardSpotSet = false;
     }
 
     private static void RefreshTriggers()
@@ -1083,7 +1248,7 @@ public static partial class CrusadeSync
             if (door.DoorTrigger != null) { doorState = (int)door.DoorTrigger.State; doorTime = door.DoorTrigger.TimeInteracting; }
             if (door.BossRoomTrigger != null) { roomState = (int)door.BossRoomTrigger.State; roomTime = door.BossRoomTrigger.TimeInteracting; }
         }
-        if (roomState == 2 && _lastRoomState != 2) PullIntoArena("host");
+        if (roomState == 2 && _lastRoomState != 2 && CoopSession.Connected) PullIntoArena("host");
         _lastRoomState = roomState;
         if (!CoopSession.Connected) return;
         int fragments = LocalFragments();
@@ -1119,7 +1284,15 @@ public static partial class CrusadeSync
         float roomTime = r.GetFloat();
         string killId = r.GetString();
         int killTotal = r.GetInt(), killCurrent = r.GetInt();
-        if (NetworkManager.Role != NetRole.Client) return;
+        if (!FromHost) return;
+        // 1.12.0: wire data clamped (trigger states 0-2, times finite, counts sane).
+        doorState = Mathf.Clamp(doorState, 0, 2);
+        roomState = Mathf.Clamp(roomState, 0, 2);
+        doorTime = Mathf.Max(0f, Finite(doorTime));
+        roomTime = Mathf.Max(0f, Finite(roomTime));
+        fragments = Mathf.Clamp(fragments, -1, 10000);
+        killTotal = Mathf.Clamp(killTotal, -1, 10000);
+        killCurrent = Mathf.Clamp(killCurrent, 0, 10000);
         _stateRecv++;
         if (fragments != _hFragments || doorState != _hDoorState || roomState != _hRoomState || killTotal != _hKillTotal)
             Log($"Guest: host's map state fragments {fragments} door {doorState} room {roomState} kill '{killId}' {killCurrent}/{killTotal}.");
@@ -1261,8 +1434,11 @@ public static partial class CrusadeSync
     {
         byte which = r.GetByte();
         bool on = r.GetBool();
-        if (NetworkManager.Role != NetRole.Host) return;
+        if (NetworkManager.Role != NetRole.Host || !IsCrusade) return;
+        if (which != TriggerDoor && which != TriggerRoom) return; // 1.12.0: only the door (0) and the room entrance (1)
         byte from = PacketRouter.From;
+        if (from == Players.HostSlot || !Players.IsPresent(from)) return;
+        EnsureHooked();
         var set = which == TriggerDoor ? OnDoor : OnRoom;
         if (on) set.Add(from); else set.Remove(from);
         Log($"Host: {CoopSession.NameOf(from)} is {(on ? "on" : "off")} the boss {(which == TriggerDoor ? "door" : "room entrance")}.");
@@ -1299,6 +1475,32 @@ public static partial class CrusadeSync
             Log($"Guest: boss room presentation over - the host's boss objective '{_hKillId}' ({_hKillCurrent}/{_hKillTotal}) instead of our own bosses.");
         }
         ApplyKillCopy();
+        GuestBossRewardSpot(m);
+    }
+
+    private static bool _rewardSpotSet;
+
+    /// <summary>1.12.0: the frame our copy completes, our UpdateAll's "bosses dead" branch (0x4117E0, once: while
+    /// CollectBloodObjective is null) drops the boss reward (SpawnPowerUpRequestLoot) at _lastBossPositionCache, which it
+    /// takes from its own BossEntities - empty on a guest (the bosses are the host's puppets), so it stayed at the
+    /// world's origin. It goes where our player is (the fight). The branch doesn't read the copy's empty
+    /// EntitiesToEliminate (RunEliminateSpecificEntitiesObjective 0x618670 only walks it, the ctor makes it).</summary>
+    private static void GuestBossRewardSpot(CrusadeGameManager m)
+    {
+        var copy = _killCopy;
+        if (copy == null || _rewardSpotSet || copy.Current < copy.Total || m.CollectBloodObjective != null) return;
+        if (m.KillLastBossObjective == null || m.KillLastBossObjective.Pointer != copy.Pointer) return;
+        _rewardSpotSet = true;
+        try
+        {
+            var own = m.BossEntities;
+            if (own != null && own.Count > 0) return; // the game has a boss of its own to take it from
+            var local = GameState.LocalPlayerEntity;
+            if (local == null) return;
+            m._lastBossPositionCache = local.transform.position;
+            Log($"Guest: the host's bosses are dead - our boss reward drops where we are ({local.transform.position}).");
+        }
+        catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][crusade] Guest: boss reward spot: {ex.Message}"); }
     }
 
     private static void ApplyKillCopy()
@@ -1407,9 +1609,15 @@ public static partial class CrusadeSync
     {
         int index = r.GetByte();
         bool on = r.GetBool();
-        if (NetworkManager.Role != NetRole.Host) return;
+        if (NetworkManager.Role != NetRole.Host || !IsCrusade) return;
+        byte from = PacketRouter.From;
+        if (from == Players.HostSlot || !Players.IsPresent(from)) return;
+        var lobby = LobbyGm;
+        var runes = lobby != null ? lobby.TitanBloodRunes : null;
+        if (runes == null || index >= runes.Length) return; // 1.12.0: not our lobby's rune
+        EnsureHooked();
         if (!GuestsOnRune.TryGetValue(index, out var set)) GuestsOnRune[index] = set = new HashSet<byte>();
-        if (on) set.Add(PacketRouter.From); else set.Remove(PacketRouter.From);
+        if (on) set.Add(from); else set.Remove(from);
         Log($"Host: {CoopSession.NameOf(PacketRouter.From)} is {(on ? "on" : "off")} titan blood rune {index}.");
     }
 
@@ -1422,7 +1630,10 @@ public static partial class CrusadeSync
         if (NetworkManager.Role == NetRole.Host)
         {
             int index = RuneIndex(rune);
-            bool guests = index >= 0 && GuestsOnRune.TryGetValue(index, out var set) && set.Count > 0;
+            bool guests = false;
+            if (index >= 0 && GuestsOnRune.TryGetValue(index, out var set))
+                foreach (byte slot in set)
+                    if (Enemies.RemoteProxy.IsAlive(slot)) { guests = true; break; } // 1.12.0: a living stand-in only
             rune.IsBeingInteracted = LocalOnRune.Contains(rune.Pointer) || guests;
             return;
         }
@@ -1489,8 +1700,8 @@ public static partial class CrusadeSync
         bool taken = r.GetBool();
         int n = r.GetByte();
         var on = new bool[n]; var timer = new float[n]; var active = new bool[n];
-        for (int i = 0; i < n; i++) { on[i] = r.GetBool(); timer[i] = r.GetFloat(); active[i] = r.GetBool(); }
-        if (NetworkManager.Role != NetRole.Client) return;
+        for (int i = 0; i < n; i++) { on[i] = r.GetBool(); timer[i] = Mathf.Max(0f, Finite(r.GetFloat())); active[i] = r.GetBool(); }
+        if (!FromHost) return;
         for (int i = 0; i < n; i++)
             if (active[i] && (i >= _hRuneActive.Length || !_hRuneActive[i])) Log($"Guest: the host's titan blood rune {i} is lit.");
         _hPortalTaken = taken;
@@ -1507,6 +1718,25 @@ public static partial class CrusadeSync
             try { var m = Map; return m != null && m._isPlayingPresentation; }
             catch { return false; }
         }
+    }
+
+    /// <summary>1.12.0: a host -> guest message really came from the host (as Loot/ChestSync).</summary>
+    private static bool FromHost => NetworkManager.Role == NetRole.Client && PacketRouter.From == Players.HostSlot;
+
+    private const float MaxRadius = 200f, MaxCoord = 100000f;
+
+    private static float Finite(float v) => float.IsNaN(v) || float.IsInfinity(v) ? 0f : v;
+
+    private static bool SanePos(Vector3 v) =>
+        !float.IsNaN(v.x) && !float.IsNaN(v.y) && !float.IsNaN(v.z) &&
+        Mathf.Abs(v.x) < MaxCoord && Mathf.Abs(v.y) < MaxCoord && Mathf.Abs(v.z) < MaxCoord;
+
+    private static Quaternion SaneRot(Quaternion q)
+    {
+        float m = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+        if (float.IsNaN(m) || float.IsInfinity(m) || m < 0.0001f) return Quaternion.identity;
+        float n = Mathf.Sqrt(m);
+        return new Quaternion(q.x / n, q.y / n, q.z / n, q.w / n);
     }
 
     private static void PutV3(NetDataWriter w, Vector3 v) { w.Put(v.x); w.Put(v.y); w.Put(v.z); }
@@ -1706,18 +1936,30 @@ public static class CrusadeGuestMapUpdatePatch
 }
 
 /// <summary>The level-up popup: frozen during a Crusade map change (CrusadeSync.AllowLevelUpUpdate), and hidden and
-/// frozen while a boss cutscene plays (Ui.Cutscene): it opens, or shows again, once the cutscene is over.</summary>
+/// frozen while a boss cutscene plays in a co-op Crusade / Mastery match (Ui.Cutscene.HoldsLevelUp): it opens, or shows
+/// again, once the cutscene is over. 1.12.0: solo and the other modes untouched, and the popup's Canvas is only turned
+/// back on when we turned it off (it used to be forced on every frame).</summary>
 [HarmonyPatch(typeof(LevelUpPanelManager), nameof(LevelUpPanelManager.OnUpdate))]
 public static class CrusadeLevelUpTransitionPatch
 {
+    private static IntPtr _hiddenCanvas; // the popup Canvas we turned off for a cutscene
+
     [HarmonyPrefix]
     public static bool Prefix(LevelUpPanelManager __instance)
     {
         try
         {
-            bool cutscene = Ui.Cutscene.Running;
+            bool cutscene = Ui.Cutscene.HoldsLevelUp;
             var canvas = __instance != null ? __instance.Canvas : null;
-            if (canvas != null && canvas.enabled == cutscene) canvas.enabled = !cutscene;
+            if (cutscene)
+            {
+                if (canvas != null && canvas.enabled) { canvas.enabled = false; _hiddenCanvas = canvas.Pointer; }
+            }
+            else if (_hiddenCanvas != IntPtr.Zero)
+            {
+                if (canvas != null && canvas.Pointer == _hiddenCanvas && !canvas.enabled) canvas.enabled = true;
+                _hiddenCanvas = IntPtr.Zero; // once: another popup (next scene) never had its Canvas touched
+            }
             // 1.10.0: a held popup doesn't count for the upgrade pause (Net/UpgradePause) until it shows again.
             if (cutscene) { Net.UpgradePause.NotePopupHeld(); return false; }
             bool allow = CrusadeSync.AllowLevelUpUpdate();
