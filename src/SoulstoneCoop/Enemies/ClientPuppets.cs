@@ -905,7 +905,9 @@ public static class ClientPuppets
         // greyed out, its boss bar gone), never recycled by us: the host's FinalPhase, replayed here by
         // Modes.MasterySync, runs on it. 6th test: its health thresholds clamped the network death, it was recycled,
         // the cutscene stopped halfway and the guest stayed frozen. 9th test (kept alive instead): no grey "dead" look
-        // and its boss bar stayed up. Now: thresholds cleared, then the normal death.
+        // and its boss bar stayed up. Now: thresholds cleared, then the normal death. Review: the game's own dissolve
+        // still recycled it on its timer (TimeToWaitUntilDissolve), maybe mid-FinalPhase; MasterySync.HoldBossDeath now
+        // holds that dissolve until the FinalPhase played here is over.
         bool masteryBoss = Modes.MasterySync.KeepForCutscene(e!);
         if (masteryBoss)
         {
@@ -931,12 +933,14 @@ public static class ClientPuppets
 
         if (masteryBoss)
         {
+            try { Modes.MasterySync.NoteMainBossDied(e!, health.HasBeenKilled); }
+            catch (Exception ex) { Plugin.StaticLog.LogWarning($"[SoulstoneCoop][puppets] #{p.NetId} (Mastery main boss) death hold: {ex.Message}"); }
             if (!health.HasBeenKilled)
             {
                 try { GameManagerUtil.DeregisterBossEntity(e!); } catch { /* best effort: the boss bar */ }
                 Plugin.StaticLog.LogWarning($"[SoulstoneCoop][puppets] #{p.NetId} (Mastery main boss) survived the network death: kept for its death cutscene, boss bar dropped.");
             }
-            else Plugin.StaticLog.LogInfo($"[SoulstoneCoop][puppets] #{p.NetId} (Mastery main boss) died here too; kept for its death cutscene.");
+            else Plugin.StaticLog.LogInfo($"[SoulstoneCoop][puppets] #{p.NetId} (Mastery main boss) died here too; its dissolve waits for its death cutscene.");
             return;
         }
 

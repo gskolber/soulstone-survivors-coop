@@ -48,7 +48,8 @@ namespace SoulstoneCoop.Modes;
 ///   - Home portal and victory: CoopLife / PortalSync know MasteryGameManager now.
 /// Packet MasteryState (150, host -> clients, ReliableOrdered, on change + every 2 s):
 ///   cycle i32 | total cycles i32 | rune triggers i32 | main boss net id u16 (0 = none) | kills enemies/elites/bosses 3 x i32 |
-///   flags u8 (1 = the host jumped to the main boss with F7).
+///   flags u8 (1 = the host jumped to the main boss with F7) | intermediate boss phases started u8 (a guest that missed
+///   one, away for a reconnect, plays it late: CatchUpPhases).
 /// </summary>
 public static class MasterySync
 {
@@ -62,10 +63,11 @@ public static class MasterySync
         public int Cycle, Total, Triggers, Enemies, Elites, Bosses;
         public ushort MainBoss;
         public bool JumpedToFinal; // the host's F7 (test key)
+        public byte Phases;        // the main boss's intermediate phases started so far (#0 started = 1...)
 
         public bool SameAs(in State o) =>
             Cycle == o.Cycle && Total == o.Total && Triggers == o.Triggers && MainBoss == o.MainBoss &&
-            Enemies == o.Enemies && Elites == o.Elites && Bosses == o.Bosses && JumpedToFinal == o.JumpedToFinal;
+            Enemies == o.Enemies && Elites == o.Elites && Bosses == o.Bosses && JumpedToFinal == o.JumpedToFinal && Phases == o.Phases;
     }
 
     // Per match (reset when the MasteryGameManager changes).
@@ -86,6 +88,9 @@ public static class MasterySync
     private static bool _allowMainBoss;
     private static Entity? _mainBossOverride;
     private static float _mainBossWaitSince = -1f;
+    private static bool _mainBossGaveUp;
+    private const float MainBossWarnAfter = 20f;
+    private const float MainBossGiveUpAfter = 60f; // counted only while the host is connected and in this run
 
     // Rune: the guest's own OnTriggerStay only runs when we replay a host trigger; the host remembers when the game's
     // own OnTriggerStay last ran (its player inside), so it doesn't fill the rune twice as fast.
@@ -143,6 +148,7 @@ public static class MasterySync
         _allowMainBoss = false;
         _mainBossOverride = null;
         _mainBossWaitSince = -1f;
+        _mainBossGaveUp = false;
         _localCollider = null;
         _localColliderOwner = IntPtr.Zero;
         Array.Clear(_guestOnRuneAt);
@@ -152,6 +158,15 @@ public static class MasterySync
         _pendingPhases.Clear();
         _phaseCheckAt = -1f;
         _phaseWatched = null;
+        _phaseWatchedAt = -1f;
+        _hostPhases = 0;
+        _phasesSeen = 0;
+        _catchUpSince = -1f;
+        _deadBoss = null;
+        _deadAt = -1f;
+        _deathHoldDone = false;
+        _finalPlayed = null;
+        _mainBossDied = false;
         _holdFor = null;
         _holdUntil = -1f;
         _jumpedToFinal = false;
@@ -177,7 +192,9 @@ public static class MasterySync
             var mm = Manager;
             IntPtr p = mm != null ? mm.Pointer : IntPtr.Zero;
             if (p != _manager) ResetFor(mm);
-            if (mm == null || NetworkManager.Role == NetRole.None) return;
+            // A guest whose host is gone (Role None, the run still latched as the client's) keeps its local part going:
+            // the main boss's held dissolve, the phase timers, the held main boss's wait (CoopLife ends the run itself).
+            if (mm == null || (NetworkManager.Role == NetRole.None && !CoopRole.IsClientSide)) return;
             if (CoopRole.IsHostSide) HostTick(mm, dt);
             else if (CoopRole.IsClientSide) ClientTick(mm, dt);
             Telemetry(mm, dt);
@@ -217,6 +234,7 @@ public static class MasterySync
         w.Put(s.MainBoss);
         w.Put(s.Enemies); w.Put(s.Elites); w.Put(s.Bosses);
         w.Put((byte)(s.JumpedToFinal ? 1 : 0));
+        w.Put(s.Phases);
         NetworkManager.Send(w, DeliveryMethod.ReliableOrdered);
         _lastSent = s;
         _hasLastSent = true;
@@ -225,7 +243,7 @@ public static class MasterySync
 
     private static State Read(MasteryGameManager mm)
     {
-        var s = new State { Cycle = mm.CurrentMasteryCycle, Total = mm.TotalCyclesAmount, Triggers = _triggers, JumpedToFinal = _jumpedToFinal };
+        var s = new State { Cycle = mm.CurrentMasteryCycle, Total = mm.TotalCyclesAmount, Triggers = _triggers, JumpedToFinal = _jumpedToFinal, Phases = _hostPhases };
         var boss = mm._mainBossEntity;
         if (boss != null && HostEnemySync.TryGetNetId(boss, out var id)) s.MainBoss = id;
         var stats = GameManagerUtil.GameStats;
@@ -352,6 +370,7 @@ public static class MasterySync
             MainBoss = r.GetUShort(),
             Enemies = r.GetInt(), Elites = r.GetInt(), Bosses = r.GetInt(),
             JumpedToFinal = r.GetByte() != 0,
+            Phases = r.GetByte(),
         };
         if (!CoopRole.IsClientSide) return;
         if (!Lobby.CoopSession.HostInRun || Lobby.CoopSession.StageTransition) return;
@@ -391,6 +410,8 @@ public static class MasterySync
         SendPresence(dt);
         MainBossTick(mm);
         KeepMainBossBar(mm, dt);
+        HoldBossDeath(mm);
+        CatchUpPhases(mm);
         if (_pendingPhases.Count > 0) PlayPendingPhases(mm);
         if (_phaseCheckAt > 0f && Time.unscaledTime >= _phaseCheckAt) CheckPhaseOutcome();
         FallGuard(dt);
@@ -491,8 +512,7 @@ public static class MasterySync
         {
             if (puppet == null)
             {
-                if (_mainBossWaitSince > 0f && Time.unscaledTime - _mainBossWaitSince > 20f)
-                    LogOnce("bosswait", $"Guest: still no main boss from the host after 20 s (net id {(_hasHost ? _host.MainBoss : 0)}).");
+                WaitForMainBoss();
                 return;
             }
             _mainBossPending = false;
@@ -519,14 +539,124 @@ public static class MasterySync
         }
     }
 
-    /// <summary>Guest, ClientPuppets.KillPuppet: the host's main boss died; its puppet stays (no network death, no
-    /// recycle) so the host's FinalPhase can play on it here. The scene change after the Home portal takes it away.</summary>
+    /// <summary>Guest, the held SpawnMainBoss and no puppet yet. Releasing the hold without it isn't an option: the
+    /// game's SpawnMainBossRoutine would get null from SpawnSpecificBoss and stop (no MainObjective, no pillars, so no
+    /// AdvanceCycle and no re-armed rune), and UpdateAll's last phase reads the null _mainBossEntity every frame (the
+    /// 1.7.0 state). Held, the game runs fine (the tests waited a few seconds every time). So:
+    ///   - the wait only counts while the host is connected and in this run; a lost host is CoopLife's (its reconnect
+    ///     window, then Surrender), and a reconnect starts the count again (the resync brings the puppets back);
+    ///   - MainBossGiveUpAfter of that with the host's boss up (or no MasteryState at all): this run can't be played here,
+    ///     so it ends cleanly the way a stale run does (CoopLife.BeginStaleRun: notice, open screens closed first,
+    ///     Surrender); back in the menu the guest can join the host's run again (a fresh resync). Not when the host
+    ///     reports no main boss (dead, or not up yet there either): ending ours wouldn't bring one.</summary>
+    private static void WaitForMainBoss()
+    {
+        float now = Time.unscaledTime;
+        if (!NetworkManager.HasPeer || !Lobby.CoopSession.HostInRun || Lobby.CoopSession.StageTransition)
+        {
+            _mainBossWaitSince = now;
+            return;
+        }
+        if (_mainBossWaitSince < 0f) _mainBossWaitSince = now;
+        if (Time.timeScale <= 0.0001f) { _mainBossWaitSince += Time.unscaledDeltaTime; return; } // a pause doesn't count
+        float waited = now - _mainBossWaitSince;
+        if (waited > MainBossWarnAfter)
+            LogOnce("bosswait", $"Guest: still no main boss from the host after {MainBossWarnAfter:F0} s (net id {(_hasHost ? _host.MainBoss : 0)}); " +
+                                $"this run ends here at {MainBossGiveUpAfter:F0} s if it doesn't come.");
+        if (waited < MainBossGiveUpAfter || _mainBossGaveUp || (_hasHost && _host.MainBoss == 0)) return;
+        _mainBossGaveUp = true;
+        Plugin.StaticLog.LogWarning($"[SoulstoneCoop][mastery] Guest: the host's main boss (net id {(_hasHost ? _host.MainBoss : 0)}) never arrived here " +
+                                    $"in {MainBossGiveUpAfter:F0} s; ending this run (no boss, pillars nor victory without it).");
+        Life.CoopLife.BeginStaleRun("the host's Mastery main boss never arrived here");
+    }
+
+    /// <summary>Guest, ClientPuppets.KillPuppet: is this the main boss? Its puppet dies the game's way but is never
+    /// recycled by us; NoteMainBossDied then holds its dissolve until the host's FinalPhase has played on it here.</summary>
     internal static bool KeepForCutscene(Entity e)
     {
         if (!CoopRole.IsClientSide) return false;
         var mm = Manager;
         var main = mm != null ? mm._mainBossEntity : null;
         return main != null && main.Pointer == e.Pointer;
+    }
+
+    // ---------------- guest: the main boss's death and its cutscene ----------------
+
+    private static Entity? _deadBoss;            // the main boss puppet, dead here, its dissolve held
+    private static float _deadAt = -1f;          // game time (the dissolve and the phases run on it)
+    private static PhaseTransition? _finalPlayed; // the FinalPhase played here
+    private static bool _mainBossDied;           // KeepMainBossBar: no bar for it any more
+    private static bool _deathHoldDone;          // let go once: the dissolve goes on
+    private const float DeathHoldNoFinal = 30f;  // dead and no FinalPhase from the host in this long: let it dissolve
+
+    /// <summary>Guest, ClientPuppets.KillPuppet, after the death: the main boss puppet is down (killed = the game's
+    /// death; not killed = it survived the network death and just stays).</summary>
+    internal static void NoteMainBossDied(Entity e, bool killed)
+    {
+        _mainBossDied = true;
+        if (!killed) return;
+        _deadBoss = e;
+        _deadAt = Time.time;
+    }
+
+    /// <summary>Guest, every frame: the dead main boss puppet's dissolve waits for the death cutscene. Review of the
+    /// 9th test's fix: once HasBeenKilled, HealthComponent.UpdateAll (0x7C0270) runs the death on its own: the death
+    /// animation, the particles off, the grey (CurrentSaturationAmount), EntityRegistry.UnregisterEntity, the minimap
+    /// icon; then CurrentTimeToWaitUntilDissolve (TimeToWaitUntilDissolve, 0 with InstantDissolve) counts down, and only
+    /// below 0 does CurrentDissolveAmount (from -2) climb; at 1, Entity.Recycle + the pool. The FinalPhase's actions run
+    /// on the boss (a PhaseTransition is a MonoBehaviour of it): recycled mid-cutscene, they stop, and ResetCameraAction,
+    /// ResumeEntityTeamAction and the HUD back never run (the guest's camera stuck, the HUD hidden). Keeping that wait
+    /// above 0 stops only the dissolve and the recycle; the dead look goes on. Let go: the FinalPhase played here and
+    /// over (Completed / Failed), or none came DeathHoldNoFinal after the death. A FinalPhase stuck Ongoing keeps the
+    /// corpse (harmless: the scene change after the Home portal takes it). A death that didn't come through KillPuppet
+    /// (the FinalPhase's KillAllEntitiesAction here, say) is held the same way.</summary>
+    private static void HoldBossDeath(MasteryGameManager mm)
+    {
+        try
+        {
+            if (_deadBoss == null)
+            {
+                if (_deathHoldDone) return;
+                var boss = mm._mainBossEntity;
+                var bh = boss != null ? boss._health : null;
+                if (bh == null || !bh.HasBeenKilled || bh.HasBeenRecycled) return;
+                _mainBossDied = true;
+                _deadBoss = boss;
+                _deadAt = Time.time;
+            }
+            var h = _deadBoss!._health;
+            if (h == null || !h.HasBeenKilled || h.HasBeenRecycled) { _deadBoss = null; _deathHoldDone = true; return; }
+            bool finalQueued = false;
+            foreach (var (kind, _) in _pendingPhases) if (kind == 2) finalQueued = true;
+            bool release;
+            string why;
+            if (_finalPlayed != null)
+            {
+                var st = _finalPlayed.State;
+                release = st != PhaseTransitionState.Waiting && st != PhaseTransitionState.Ongoing && !finalQueued;
+                why = $"its death cutscene is over here ({st})";
+            }
+            else
+            {
+                release = !finalQueued && Time.time - _deadAt > DeathHoldNoFinal;
+                why = $"no death cutscene from the host in {DeathHoldNoFinal:F0} s";
+            }
+            if (release)
+            {
+                _deadBoss = null;
+                _deathHoldDone = true;
+                Plugin.StaticLog.LogInfo($"[SoulstoneCoop][mastery] Guest: the main boss's dissolve goes on: {why}.");
+                return;
+            }
+            if (h.CurrentTimeToWaitUntilDissolve < 1f) h.CurrentTimeToWaitUntilDissolve = 1f;
+            LogOnce("deathhold", "Guest: the main boss died here; its dissolve waits for its death cutscene.");
+        }
+        catch (Exception ex)
+        {
+            _deadBoss = null;
+            _deathHoldDone = true;
+            if (_errors++ < 5) Plugin.StaticLog.LogError($"[SoulstoneCoop][mastery] Holding the main boss's dissolve: {ex.Message}");
+        }
     }
 
     /// <summary>Guest, prefix of ObjectivesPanelReferences.RunEliminateSpecificEntitiesObjective: the main boss
@@ -860,6 +990,7 @@ public static class MasterySync
                 }
         }
         if (kind < 0) return;
+        if (kind == 1 && index + 1 > _hostPhases) _hostPhases = (byte)Math.Min(index + 1, 255);
         WatchPhase(tr, kind == 0 ? "intro" : kind == 2 ? "final" : $"#{index}");
         Plugin.StaticLog.LogInfo($"[SoulstoneCoop][mastery] Host: main boss phase {(kind == 0 ? "intro" : kind == 2 ? "final" : $"#{index}")} started: {Describe(tr)}.");
         if (!NetworkManager.HasPeer) return;
@@ -876,18 +1007,59 @@ public static class MasterySync
         byte kind = r.GetByte(), index = r.GetByte();
         if (!CoopRole.IsClientSide || Manager == null) return;
         _pendingPhases.Add((kind, index));
+        if (kind == 1 && index + 1 > _phasesSeen) _phasesSeen = index + 1;
     }
 
-    /// <summary>A boss phase (intro, arena, death) is playing on this machine: casting stops on purpose.</summary>
+    private static float _phaseWatchedAt = -1f; // game time: the phase's actions run on it (a pause holds both)
+    private const float PhaseCutsceneMax = 45f;
+
+    /// <summary>Counts the boss phases watched on this machine (CastSync: its watchdog's pause is per phase).</summary>
+    internal static int BossPhaseSerial { get; private set; }
+
+    /// <summary>A boss phase (intro, arena, death) is playing on this machine: casting stops on purpose. Review: a phase
+    /// stuck Ongoing (one of its actions waiting forever, or its boss recycled under it) read as a cutscene for the rest
+    /// of the match (no stall warnings, overlays hidden): it counts PhaseCutsceneMax of game time at most.</summary>
     internal static bool BossCutsceneRunning
     {
         get
         {
             var tr = _phaseWatched;
             if (tr == null || Manager == null) return false;
+            if (_phaseWatchedAt >= 0f && Time.time - _phaseWatchedAt > PhaseCutsceneMax) return false;
             try { var s = tr.State.ToString(); return s == "Ongoing" || s == "Waiting"; }
             catch { return false; }
         }
+    }
+
+    // ---------------- guest: boss phases missed (reconnect) ----------------
+
+    private static byte _hostPhases;   // host: intermediate phases started (MasteryState)
+    private static int _phasesSeen;    // guest: intermediate phases the host sent us (or caught up)
+    private static float _catchUpSince = -1f;
+    private const float CatchUpGrace = 3f;
+
+    /// <summary>Guest: the host started more intermediate phases (the arena portal...) than we ever got: we were away
+    /// (a reconnect; MasteryBossPhase is an event, the host doesn't send it again). Play the next missed one on our
+    /// puppet, as if it came late; one at a time, after any phase playing here is over. The 60 u check after it
+    /// (CheckPhaseOutcome) still takes us to the host if it doesn't. Intro and final aren't caught up: one is a
+    /// presentation, the other comes with the boss's death (and the victory from the host's RunEnd).</summary>
+    private static void CatchUpPhases(MasteryGameManager mm)
+    {
+        if (!_hasHost || _host.Phases <= _phasesSeen || _pendingPhases.Count > 0 || _holdFor != null || _mainBossDied || BossCutsceneRunning)
+        {
+            _catchUpSince = -1f;
+            return;
+        }
+        var boss = mm._mainBossEntity;
+        if (boss == null || !ClientPuppets.IsPuppet(boss) || _mainBossPending) { _catchUpSince = -1f; return; }
+        float now = Time.unscaledTime;
+        if (_catchUpSince < 0f) { _catchUpSince = now; return; } // the event may be right behind (ordering, a pause)
+        if (now - _catchUpSince < CatchUpGrace) return;
+        _catchUpSince = -1f;
+        int index = _phasesSeen;
+        _phasesSeen++;
+        _pendingPhases.Add((1, (byte)index));
+        Plugin.StaticLog.LogWarning($"[SoulstoneCoop][mastery] Guest: the host is past main boss phase #{index} ({_host.Phases} started there), we never got it: playing it now.");
     }
 
     /// <summary>Guest, ClientPuppets.DriveMovement: true = leave the main boss puppet where it is (no host position)
@@ -914,6 +1086,8 @@ public static class MasterySync
     {
         _phaseWatched = tr;
         _phaseWatchedName = name;
+        _phaseWatchedAt = Time.time;
+        BossPhaseSerial++;
         _phaseCheckAt = Time.unscaledTime + PhaseCheckDelay;
         _phaseRechecks = 0;
     }
@@ -990,7 +1164,7 @@ public static class MasterySync
     /// revived, a phase), the game never made a new one. Registered while it lives; ClientPuppets deregisters it.</summary>
     private static void KeepMainBossBar(MasteryGameManager mm, float dt)
     {
-        if (!_mainBossAwake) return;
+        if (!_mainBossAwake || _mainBossDied) return; // died here (or survived the network death): no bar again
         _bossBarTimer += dt;
         if (_bossBarTimer < 0.5f) return;
         _bossBarTimer = 0f;
@@ -1067,6 +1241,7 @@ public static class MasterySync
                 _phasesPlayed++;
                 WatchPhase(tr, name);
                 if (kind != 2) { _holdFor = tr; _holdUntil = Time.unscaledTime + HoldMax; }
+                else _finalPlayed = tr; // the dead boss's dissolve waits for it (HoldBossDeath)
                 Plugin.StaticLog.LogInfo($"[SoulstoneCoop][mastery] Guest: played the host's main boss phase {name}: {Describe(tr)}.");
             }
             catch (Exception ex)

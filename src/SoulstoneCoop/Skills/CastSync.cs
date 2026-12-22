@@ -392,6 +392,33 @@ public static class CastSync
     private static float _forceStopSince = -1f, _forceStopReportAt, _disabledSince = -1f, _disabledReportAt;
     private static IntPtr _ownerMismatchLogged;
 
+    // Review: a boss phase stuck Ongoing, or a HUD the game never showed again (Ui.Cutscene.Running), counted as a
+    // cutscene with no end and kept this watchdog quiet for the rest of the match. Quiet for CutsceneQuietMax of game
+    // time per cutscene at most (a new Mastery boss phase starts a new count).
+    private const float CutsceneQuietMax = 30f;
+    private static float _cutsceneSince = -1f;
+    private static int _cutscenePhase = -1;
+    private static bool _cutsceneCapLogged;
+
+    private static bool CutsceneQuiet()
+    {
+        if (!Modes.MasterySync.BossCutsceneRunning && !Ui.Cutscene.Running) { _cutsceneSince = -1f; return false; }
+        int phase = Modes.MasterySync.BossPhaseSerial;
+        if (_cutsceneSince < 0f || phase != _cutscenePhase)
+        {
+            _cutsceneSince = Time.time;
+            _cutscenePhase = phase;
+            _cutsceneCapLogged = false;
+        }
+        if (Time.time - _cutsceneSince < CutsceneQuietMax) return true;
+        if (!_cutsceneCapLogged)
+        {
+            _cutsceneCapLogged = true;
+            Plugin.StaticLog.LogWarning($"[SoulstoneCoop][casts] A boss cutscene has lasted over {CutsceneQuietMax:F0} s here (stuck?); the cast watchdog is back on.");
+        }
+        return false;
+    }
+
     /// <summary>In a co-op run, alive, not paused, auto-cast on and enemies around, but no cast of ours for
     /// StallSeconds of game time: the "can't attack any more" state (the ascension summons report). Logs what
     /// could be in the way, and turns off any other player auto-cast that was never set up (its UpdateAll would throw
@@ -410,13 +437,14 @@ public static class CastSync
         {
             _lastLocalCast = -1f;
             _forceStopSince = _disabledSince = -1f;
+            if (Time.timeScale > 0f) _cutsceneSince = -1f; // a pause keeps the cutscene's count (on game time)
             return;
         }
         var local = GameState.LocalPlayerEntity;
         var auto = local != null ? local._playerSkillAutoCast : null;
         if (local == null || auto == null) { _lastLocalCast = -1f; return; }
         bool outOfPlay = Life.CoopLife.LocalOut;
-        bool cutscene = Modes.MasterySync.BossCutsceneRunning || Ui.Cutscene.Running;
+        bool cutscene = CutsceneQuiet();
         CheckAutoCastState(local, auto, outOfPlay, cutscene);
         if (auto.ForceStopAutoCasting || outOfPlay || cutscene) { _lastLocalCast = Time.time; return; }
         if (_lastLocalCast < 0f || Time.time < _lastLocalCast) { _lastLocalCast = Time.time; return; }
