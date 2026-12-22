@@ -7,7 +7,7 @@ An unofficial fan mod, not affiliated with or endorsed by the game's developers.
 <p align="center"><img src="docs/media/coop-ui-demo.gif" alt="The Co-op tab: inviting through Steam, direct IP and a lobby of 5 players" width="720"></p>
 <p align="center"><sub><a href="docs/media/coop-ui-demo.mp4">Video (mp4)</a></sub></p>
 
-> **Status: 1.11.** Played by two people over Steam; 3+ players have only been tested on one PC so far. See [What works](#what-works) and [Known limitations](#known-limitations).
+> **Status: 1.12.** See [What works](#what-works) and [Known limitations](#known-limitations).
 
 ## Install
 
@@ -34,7 +34,7 @@ In a run:
 
 - Upgrade choices pause the whole match for everyone (since 1.10.0) and open on the game's own panel: pick with the mouse, the keys or the gamepad as in single player. With `[Coop] UpgradeSelectionPause = false` (host) they don't pause and open as the compact panel instead: **1-4** pick (gamepad: D-pad left/right to choose, up to pick), **Tab** (or D-pad down) hides or shows it.
 - **F4** (host) lifts everyone else's pause right away.
-- Hold the dash key to keep dashing: you dash again each time a charge comes back, until you let go (since 1.11.0, `[Gameplay] HoldToDash`; solo too).
+- Hold the dash key to keep dashing: you dash again each time a charge comes back, until you let go (since 1.11.0, `[Gameplay] HoldToDash`; co-op only).
 - A guest who connects while the host is in a run is brought into it; one who surrendered presses **Fight** in the menu to go back in (see [Known limitations](#known-limitations)).
 
 Direct IP is also available (**Host by IP** / type the host's IP → **Join**, UDP port 7777). Over the internet it needs a gaming VPN (Tailscale, ZeroTier, Radmin) or a forwarded port.
@@ -55,7 +55,7 @@ Direct IP is also available (**Host by IP** / type the host's IP → **Join**, U
 | Map tasks | The objective markers on the map appear for everyone, and any player can start them (faster with more players on the marker); everyone sees the task's timer or kill counter; the enemies and the reward are shared |
 | Pause | Anyone's pause freezes everyone and the host can unpause for all. Upgrade choices (level-ups, chests, elite and boss power-ups) pause the whole match while any player still has one to pick, and it goes on by itself once every player has picked every queued choice; the others see who they're waiting for. The host's `[Coop] UpgradeSelectionPause = false` brings back the compact see-through panel you keep playing under, without pausing |
 | Death | Downed state, any ally standing next to you revives you: a ring on the ground shows the revive area and fills as you're revived, and a line ties each downed player to the nearest living ally (stepping away to dodge only slowly drains the revive bar); XP you pick up while down is added when you get up (revived, victory or portal); defeat only when everyone is down; with the host down, enemies keep coming to the players still standing; the God's meteors go after every living player, not only the host; a party panel shows every partner's health, level, XP, revives left and whether they are down or dead |
-| Game modes | Survivors, with its Endless and challenge (Boss Rush) portals; Mastery since 1.8.0 (the main boss with its intro, arena and death cutscenes, the rune, cycles, pillars, the victory and the Home portal follow the host; tested on one PC); Crusade since 1.9.0, in part: the lobby, the map changes (since 1.11.0 the next map is voted, everyone goes), map tasks (their bosses come out next to whoever started the task) and the boss room |
+| Game modes | Survivors, with its Endless and challenge (Boss Rush) portals; Mastery since 1.8.0 (the main boss with its intro, arena and death cutscenes, the rune, cycles, pillars, the victory and the Home portal follow the host); Crusade since 1.9.0, in part: the lobby, the map changes (since 1.11.0 the next map is voted, everyone goes), map tasks (their bosses come out next to whoever started the task) and the boss room |
 | End of run | Victory, Home portal, Endless and challenge portals and Restart happen for everyone; the host surrendering ends the run for all |
 | Disconnects | A dropped connection reconnects by itself for 45 s and the run goes on (no reload); the host leaving ends everyone's run with a notice; a guest leaving (or surrendering) lets the others continue |
 | Language | The mod's own texts follow the game's language: English and Portuguese written by hand; Spanish, French, German, Russian, Chinese and Japanese machine-translated |
@@ -65,7 +65,7 @@ Direct IP is also available (**Host by IP** / type the host's IP → **Join**, U
 - Rejoining a run in progress (`[Coop] AllowRejoin`, on by default since 1.6; older configs keep `false`): a dropped connection reconnects by itself for 45 s and keeps playing the same run with its build; a player who surrendered and rejoins with Fight, or anyone new, joins as a new character.
 - If the host went through a portal, restarted or went back to the menu while you were disconnected, your old match ends a few seconds after you reconnect and you're brought into the host's current run as a new character.
 - A guest's "on dash dodge" upgrades don't trigger (the dodge itself works since 1.6.1).
-- Mastery (1.8.0) has only been played on one PC so far. The rune goes off on the host's side, a moment after it fills on a guest's screen. In the main boss's arena, each player only sees their own channeling effect on the boss.
+- Mastery: the rune goes off on the host's side, a moment after it fills on a guest's screen. In the main boss's arena, each player only sees their own channeling effect on the boss.
 - Crusade (1.9.0): the lobby, map changes, map tasks and the boss room (objectives, door, presentation, bosses) are shared; after the map's boss dies, the titan blood and exit portals are still the host's, and the goblin cave's chests and the final boss aren't shared yet. Restart isn't followed in Crusade.
 - Upgrade pause (1.10.0): with auto level-up switched off in the game's options, queued points don't pause anyone until that player opens the upgrade panel (the game doesn't open it by itself then). Legionnaire / Demon Hunter (issue #8): in a scripted 3-player test the Legionnaire's ascension summons and the Demon Hunter's demon captures no longer stop anyone's attacks (nor on 1.9.0); the Legionnaire's rescue of a fallen centurion itself wasn't played. If it still happens, send the affected player's log (`[loopguard]` / `[casts]` lines).
 - A partner's mod skin only shows if you have the same mod installed; otherwise you see their character's default skin.
